@@ -12,11 +12,15 @@ import { diffRoms } from '../../shared/nds.mjs';
 import { catalog } from './library.mjs';
 import { writeFileAtomic, httpError, logLine } from './fsutil.mjs';
 import { ALL_SLOTS, MODES, slotsOf, defaultRunName } from '../../shared/slots.mjs';
-import { needsIdenticalRom } from '../../shared/restart.mjs';
+import { needsIdenticalRom, isHackRun, pairRandoOk, ownWorldJoin } from '../../shared/restart.mjs';
 import { pairMate } from '../../shared/pair-titles.mjs';
 import { cleanShiny } from '../../shared/shiny.mjs';
 import { applyShiny } from './shiny.mjs';
+import { ctrFileReport } from './ctr.mjs';
 import { packFormatOf } from '../../shared/runpack.mjs';
+import { isHostKey } from '../../shared/hostrules.mjs';
+import { signRules, isHostComputer } from './hostkey.mjs';
+import { TOGETHER_SYSTEMS, libraryIdOf, okLibraryId } from '../../shared/playtogether.mjs';
 
 /** Runs from before 1–4 players were always a pair – the default where no slots are passed (shared/slots.mjs). */
 const PAIR = ['p1', 'p2'];
@@ -240,7 +244,10 @@ export function mergeDocEntries(stored, incoming) {
     if (!src || typeof src !== 'object' || Array.isArray(src)) continue;
     for (const [k, raw] of Object.entries(src)) {
       if (UNSAFE_DOC_KEYS.has(k) || !valid(raw)) continue;
-      const e = { v: raw.v === undefined ? null : raw.v, t: Math.min(raw.t, maxT), by: typeof raw.by === 'string' ? raw.by.slice(0, DOC_MAX_BY) : '' };
+      const v = raw.v === undefined ? null : raw.v;
+      // the host's signed rules keep the timestamp they are signed for (the browser checked them before it stored them)
+      const exact = k === 'rules' && v && typeof v === 'object' && typeof v.sig === 'string' && v.rev === raw.t;
+      const e = { v, t: exact ? raw.t : Math.min(raw.t, maxT), by: typeof raw.by === 'string' ? raw.by.slice(0, DOC_MAX_BY) : '' };
       if (newer(e, out[k])) out[k] = e;
     }
   }
@@ -321,6 +328,8 @@ export function checkPack(pack) {
     ...(pack.mode ? { mode: pack.mode } : {}),
     // the host's shiny rate – every player's game is patched with it (unknown values: the games' own odds)
     shiny: cleanShiny(pack.shiny),
+    // the host and the key of their rules (shared/hostrules.mjs) – a pack without them: an older host
+    ...(pack.mode !== 'nuzlocke' && isHostKey(pack.hostKey) ? { hostKey: pack.hostKey, host: ALL_SLOTS.includes(pack.host) && players[pack.host] ? pack.host : 'p1' } : {}),
   };
 }
 
@@ -344,6 +353,8 @@ export function runPack(m) {
     outputs: Object.fromEntries(Object.entries(m.outputs || {}).map(([k, v]) => [k, { sha1: v.sha1 }])),
     rules: stripLocalRules(m.rules || null),
     game: m.game || null,
+    // who sets the rules, and the key their signature is checked with (shared/hostrules.mjs – older apps ignore both)
+    ...(m.hostKey ? { host: m.host || 'p1', hostKey: m.hostKey } : {}),
     ...(m.shiny ? { shiny: m.shiny } : {}),
   };
 }
@@ -406,7 +417,15 @@ async function buildInto(opts, onLog, onProgress, bridge) {
   const identity = opts.identity;
   const existing = readManifest(identity.id);
   const { mode, slots, players } = runPlayers(opts, existing);
-  const buildFor = [].concat(opts.buildFor || slots).filter((s) => slots.includes(s));
+  const together = mode === 'together';
+  // Play together (shared/playtogether.mjs › save model): this computer's player plays their own library game with its
+  // own battery save – exactly one slot per computer (two slots here would share one library save), never randomized,
+  // never shiny-patched, the ROM byte for byte the library's
+  if (together) {
+    opts = { ...opts, randomize: false, shiny: null, sharedSeed: false, seeds: {}, values: {}, introSave: false };
+    if (opts.buildFor && [].concat(opts.buildFor).length > 1) throw httpError(400, 'Play together builds only your own game', 'togetherOneSlot');
+  }
+  const buildFor = [].concat(opts.buildFor || (together ? slots.slice(0, 1) : slots)).filter((s) => slots.includes(s));
   if (!buildFor.length) throw httpError(400, 'No valid player to build', 'noBuildPlayer');
   const dir = runDir(identity.id);
   mkdirSync(dir, { recursive: true });
@@ -414,10 +433,16 @@ async function buildInto(opts, onLog, onProgress, bridge) {
 
   // a player who joined with the other title of the pair (the imported invite still names the host's game)
   const pairedWithHost = !!(existing?.game?.id && opts.gameId && pairMate(existing.game.id) === opts.gameId);
+  // a partner's seat built here for a link session (POST /api/link/build – maybe from the pair's other title, the one
+  // that partner plays): only that slot's game; the run itself (its game, base ROM, patch) stays the one played here
+  const partnerSeat = !!(opts.partnerSeat && existing && Object.keys(existing.outputs || {}).length);
   const patched = preparePatchedRom(opts.romId, opts.patchId || null, onLog, opts.config || {});
   // 3DS: without the randomizer the game file is linked/copied as it is (1–4 GB); randomized, UPR ZX rebuilds it as
   // one .cxi per player (server/lib/ctrrando.mjs)
   const ctr = patched.system === '3ds';
+  if (together && !TOGETHER_SYSTEMS.includes(patched.system)) throw httpError(400, 'Play together needs a game that can link (Game Boy, Game Boy Advance or DS)', 'togetherSystem');
+  // a cut-off copy of a 3DS game (server/lib/ctrcheck.mjs): neither randomized nor linked into a run
+  if (ctr && ctrFileReport(patched.path).integrity?.state === 'damaged') throw httpError(409, 'This 3DS game file is incomplete', 'ctrIncomplete');
   const manifest = {
     ...(existing || {}),
     id: identity.id,
@@ -442,12 +467,36 @@ async function buildInto(opts, onLog, onProgress, bridge) {
       sharedSeed: !!opts.sharedSeed,
     },
     rules: stripLocalRules(opts.rules || existing?.rules || null), // the Discord webhook lives in the local config
-    // another shiny rate (Gen 3–5 originals): patched into every player's game below, after the randomizer
-    shiny: cleanShiny(opts.shiny !== undefined ? opts.shiny : existing?.shiny),
-    // outputs of slots the run no longer has (a rebuild with fewer players) would be offered for download
-    outputs: Object.fromEntries(Object.entries(existing?.outputs || {}).filter(([s]) => slots.includes(s))),
+    // the host – the player of the computer that creates a SoulLink (a new attempt: whoever started it); it signs the
+    // rules (shared/hostrules.mjs – the key is made below, once the folder exists)
+    ...((mode === 'soullink' || together) && !existing && slots.includes(opts.host) ? { host: opts.host } : {}),
+    // another shiny rate (Gen 3–5 originals): patched into every player's game below, after the randomizer – never in
+    // Play together (the player's own game)
+    shiny: together ? null : cleanShiny(opts.shiny !== undefined ? opts.shiny : existing?.shiny),
+    // outputs of slots the run no longer has (a rebuild with fewer players) would be offered for download (Play
+    // together: only this computer's own slot – the one being built – ever has a game here)
+    outputs: Object.fromEntries(Object.entries(existing?.outputs || {}).filter(([s]) => slots.includes(s) && (!together || buildFor.includes(s)))),
     warnings: [],
   };
+  if (partnerSeat) {
+    for (const k of ['base', 'patch', 'game', 'patchedSha1', 'warnings', 'diff']) {
+      if (existing[k] === undefined) delete manifest[k];
+      else manifest[k] = existing[k];
+    }
+    manifest.warnings = [...(existing.warnings || [])];
+    manifest.randomizer = { ...manifest.randomizer, ...(existing.randomizer?.settingsString ? { settingsString: existing.randomizer.settingsString } : {}) };
+  }
+  // the game this build's files are made from (a partner's seat: maybe the pair's other title)
+  const builtGame = opts.gameId || existing?.game?.id || null;
+  // Joining a randomized original: what the host built it from (the invite's game and base ROM), kept for good. A player
+  // on another release or the pair's other title has a world of their own – a partner's older souldew, which doesn't
+  // say what its seat is built from, can't link with them (server/app.mjs /api/link/resolve `outdated`).
+  if (!partnerSeat && existing?.imported && !Object.keys(existing.outputs || {}).length && pairRandoOk(existing)) {
+    manifest.hostBase = { game: existing.game?.id || null, crc: existing.base?.crc ? String(existing.base.crc).toUpperCase() : null };
+  }
+  // this computer's own game is another release or edition than the host's in an own-world run (its seats then differ)
+  const ownWorld = !!(!partnerSeat && manifest.hostBase && ownWorldJoin(manifest) && !isHackRun(manifest)
+    && (String(patched.baseCrc || '').toUpperCase() !== String(manifest.hostBase.crc || '').toUpperCase() || builtGame !== manifest.hostBase.game));
 
   const gameLabel = (patched.patchName || opts.gameTitle || patched.header?.title || 'Pokemon').replace(/^Pokémon\s*/i, '').replace(/\.(xdelta|vcdiff|xdelta3|bps|ups|ips)$/i, '')
     .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]+/g, '').trim() || 'Pokemon'; // becomes part of a file name
@@ -492,11 +541,12 @@ async function buildInto(opts, onLog, onProgress, bridge) {
         try {
           res = await bridge(['randomize', patched.path, romOut, propsFile, seed, logOut, dataOut], { ctr: true, onLine: ctrProgress(step) });
         } catch (e) {
+          const err = ctrRandoError(e); // (first: a file error notes the free space as it was when the build stopped)
           rmSync(romOut, { force: true }); // a half-written game must never be played or compared
-          throw ctrRandoError(e);
+          throw err;
         }
-        for (const w of res.warnings) if (!manifest.warnings.includes(w)) manifest.warnings.push(w);
-        manifest.randomizer.settingsString = res.settingsString;
+        for (const w of res.warnings) if (!partnerSeat && !manifest.warnings.includes(w)) manifest.warnings.push(w);
+        if (!partnerSeat) manifest.randomizer.settingsString = res.settingsString;
         const s = ((Date.now() - t) / 1000).toFixed(1);
         onLog(logLine('ctrHash', `Done in ${s} s – computing the checksum …`, { s }));
         step({ phase: 'hash' });
@@ -517,8 +567,8 @@ async function buildInto(opts, onLog, onProgress, bridge) {
       } catch (e) {
         throw randomizerError(e);
       }
-      for (const w of res.warnings) if (!manifest.warnings.includes(w)) manifest.warnings.push(w);
-      manifest.randomizer.settingsString = res.settingsString;
+      for (const w of res.warnings) if (!partnerSeat && !manifest.warnings.includes(w)) manifest.warnings.push(w);
+      if (!partnerSeat) manifest.randomizer.settingsString = res.settingsString;
       const s = ((Date.now() - t) / 1000).toFixed(1);
       onLog(logLine('randomized', `Done in ${s} s`, { s }));
     } else if (ctr) {
@@ -526,7 +576,7 @@ async function buildInto(opts, onLog, onProgress, bridge) {
       rmSync(dataOut, { force: true });
       rmSync(logOut, { force: true });
     } else {
-      copyFileSync(patched.path, romOut);
+      copyFileSync(patched.path, romOut, fsConstants.COPYFILE_FICLONE); // (a clone where the disk can: a DS game is up to 512 MB per player)
       rmSync(dataOut, { force: true });
       rmSync(logOut, { force: true });
     }
@@ -557,15 +607,29 @@ async function buildInto(opts, onLog, onProgress, bridge) {
       sha1,
       builtAt: new Date().toISOString(),
       expectedSha1: opts.expectedOutputs?.[slot]?.sha1 || null,
+      // what this file is built from: the game (catalog id) and its base ROM's CRC32 – a randomized seat is rebuilt
+      // from exactly these, its seed and the run's settings (a partner's seat may be the pair's other title)
+      gameId: builtGame,
+      baseCrc: patched.baseCrc || null,
+      // Play together: the library game this slot plays – its battery save is this slot's save (server/app.mjs
+      // defaultSavePath), so the progress is one and the same in the library and in the run
+      ...(together && okLibraryId(libraryIdOf(opts.romId, opts.patchId)) ? { library: libraryIdOf(opts.romId, opts.patchId) } : {}),
     };
+    // (a Play together's games may differ – nothing to match against the host's)
+    if (together) manifest.outputs[slot].expectedSha1 = null;
     if (manifest.outputs[slot].expectedSha1) {
       manifest.outputs[slot].matchesFriend = manifest.outputs[slot].expectedSha1 === sha1;
       // Only randomized or patched runs need byte-identical ROMs – a plain run may use another release of the game,
       // or the other title of its pair (SoulSilver in a HeartGold run).
-      const mustMatch = needsIdenticalRom(manifest);
+      // A randomized own-world run joined with another release or the other title builds that player's own world from
+      // their copy.
+      const mustMatch = needsIdenticalRom(manifest) && !ownWorld;
       const name = { name: player.name };
       onLog(manifest.outputs[slot].matchesFriend
         ? logLine('romMatches', `✔ The ROM for ${player.name} is byte-identical to your friend’s`, name)
+        : ownWorld && pairedWithHost
+          ? logLine('romPairRando', `ℹ ${player.name} plays the other edition with the host’s randomizer settings – their world is their own`, name)
+        : ownWorld ? logLine('romOwnWorld', `ℹ ${player.name} plays another release with the host’s randomizer settings – their world is their own`, name)
         : mustMatch ? logLine('romDiffers', `⚠ The ROM for ${player.name} differs from the run pack (another base ROM or version?)`, name)
           : pairedWithHost ? logLine('romPairMate', `ℹ ${player.name} plays the other edition of the pair than the host – that’s fine, everyone plays their own copy`, name)
             : logLine('romOtherRelease', `ℹ The ROM for ${player.name} is another release of the game than the host’s – that’s fine, everyone plays their own copy`, name));
@@ -574,7 +638,7 @@ async function buildInto(opts, onLog, onProgress, bridge) {
 
   // Sanity check: which game files did the randomizer touch? (first built slot)
   const first = buildFor[0];
-  if (manifest.randomizer.enabled && first && ext === 'nds') {
+  if (manifest.randomizer.enabled && first && ext === 'nds' && !partnerSeat) {
     try {
       const a = new Uint8Array(readFileSync(patched.path));
       const b = new Uint8Array(readFileSync(join(dir, manifest.outputs[first].rom)));
@@ -583,6 +647,9 @@ async function buildInto(opts, onLog, onProgress, bridge) {
       manifest.diff = null;
     }
   }
+  // the creator's computer signs the rules it builds the run with (a new attempt brings the old run's signature: a new
+  // one, with this run's key) – a joining player's computer keeps the host's signed rules from the pack
+  if (isHostComputer(manifest)) signRules(manifest, manifest.rules || {});
   writeManifest(manifest);
   writeFileAtomic(join(dir, 'run-pack.soullink.json'), JSON.stringify(runPack(manifest), null, 2));
   return manifest;

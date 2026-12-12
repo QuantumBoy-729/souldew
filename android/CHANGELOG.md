@@ -2,6 +2,14 @@
 
 `android-release.yml` takes the release notes from the section of the version being released (`android/version.properties`).
 
+## 1.2.0
+
+**Personal build on souldew 3.3.1** – the server and the web app are the same souldew as on the desktop (3.3.1), with the
+Android app's touch controls and Android changes on top. See CHANGELOG.md for what 3.0 to 3.3.1 changed.
+
+- Install over 1.1.0 (same signing key).
+- Not tested on a device yet.
+
 ## 1.1.0
 
 **Personal build on souldew 2.8.1** – the Android app now carries every fix of souldew 2.7.5 to 2.8.1 (the server and the

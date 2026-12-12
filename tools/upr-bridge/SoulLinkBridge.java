@@ -47,6 +47,10 @@ import java.util.ResourceBundle;
  *   java -cp PokeRandoZX.jar:bridge SoulLinkBridge info <rom> [<settings.properties> <seed>]
  *   java -cp PokeRandoZX.jar:bridge SoulLinkBridge fields
  *   java -cp PokeRandoZX.jar:bridge SoulLinkBridge randomize <rom> <out.nds> <settings.properties> <seed> <log.txt> <data.json>
+ *   java -cp PokeRandoZX.jar:bridge SoulLinkBridge tmcompat <case.json>   (tests: TmFollow on plain data or a stand-in game)
+ *
+ * Settings keys starting with @ are souldew's own: @base (a UPR settings string), @miscTweaks and @tmsFollowMoves
+ * ("TM compatibility follows the TM moves", see TmFollow – an older bridge ignores it with an "Unknown setting" warning).
  *
  * 3DS games (Gen 6: X/Y, Omega Ruby/Alpha Sapphire; Gen 7: Sun/Moon, Ultra Sun/Ultra Moon) go through UPR ZX's own
  * Gen6/Gen7RomHandler: a decrypted .3ds/.cci/.cxi in, one rebuilt, self-contained .cxi out (the same file every
@@ -61,7 +65,7 @@ public class SoulLinkBridge {
 
     public static void main(String[] args) throws Exception {
         if (args.length == 0) {
-            System.err.println("usage: info <rom> [<settings> <seed>] | fields | randomize <rom> <out> <settings> <seed> <log> <json>");
+            System.err.println("usage: info <rom> [<settings> <seed>] | wild <rom> | fields | randomize <rom> <out> <settings> <seed> <log> <json>");
             System.exit(2);
         }
         try {
@@ -69,16 +73,21 @@ public class SoulLinkBridge {
                 info(args[1], args.length > 3 ? args[2] : null, args.length > 3 ? Long.parseLong(args[3]) : 0L);
             } else if ("arm9".equals(args[0])) {
                 // debug: dump UPR's decompressed arm9 so code tweaks can be checked against hacks
-                RomHandler h = load(args[1]);
+                RomHandler h = load(args[1], false);
                 Field f = h.getClass().getSuperclass().getDeclaredField("arm9");
                 f.setAccessible(true);
                 FileOutputStream o = new FileOutputStream(args[2]);
                 o.write((byte[]) f.get(h));
                 o.close();
+            } else if ("wild".equals(args[0])) {
+                wild(args[1]);
             } else if ("fields".equals(args[0])) {
                 fields();
             } else if ("randomize".equals(args[0])) {
                 randomize(args[1], args[2], args[3], Long.parseLong(args[4]), args[5], args[6]);
+            } else if ("tmcompat".equals(args[0])) {
+                String json = new String(java.nio.file.Files.readAllBytes(new File(args[1]).toPath()), StandardCharsets.UTF_8);
+                System.out.println("@@JSON " + (json.contains("\"tmMoves\"") ? TmFollow.runHandlerCase(json) : TmFollow.runCase(json)));
             } else {
                 System.err.println("unknown command " + args[0]);
                 System.exit(2);
@@ -117,7 +126,12 @@ public class SoulLinkBridge {
         }
     }
 
-    private static RomHandler load(String rom) throws Exception {
+    /**
+     * `followTms`: the game gets a handler that rewrites TM compatibility after UPR picked the TM moves (TmFollow) –
+     * Gen 1–3 and 6–7 then load through souldew's subclass instead of UPR's factory (only then: a run without the
+     * option loads exactly as before). The original data is read here, before anything is randomized.
+     */
+    private static RomHandler load(String rom, boolean followTms) throws Exception {
         String path = new File(rom).getAbsolutePath();
         java.util.Random random = com.dabomstew.pkrandom.RandomSource.instance();
         RomHandler handler = null;
@@ -126,7 +140,8 @@ public class SoulLinkBridge {
             RomHandler.Factory[] ctr = { new Gen6RomHandler.Factory(), new Gen7RomHandler.Factory() };
             for (RomHandler.Factory f : ctr) {
                 if (f.isLoadable(path)) {
-                    handler = f.create(random);
+                    // (X/Y and Omega Ruby/Alpha Sapphire always through FollowGen6: its keepCaveOfOrigin guard, #89)
+                    handler = followTms || f instanceof Gen6RomHandler.Factory ? followHandler(f, random) : f.create(random);
                     break;
                 }
             }
@@ -135,6 +150,7 @@ public class SoulLinkBridge {
             }
             if (!handler.loadRom(path)) throw new IllegalStateException("UPR could not load the 3DS game");
             System.out.println("@@FILES " + romfsFileCount(handler));
+            if (followTms) ((TmFollow.Host) handler).setTmFollow(TmFollow.snapshot(handler));
             return handler;
         }
         if (new Gen4RomHandler.Factory().isLoadable(path)) {
@@ -150,7 +166,7 @@ public class SoulLinkBridge {
             };
             for (RomHandler.Factory f : factories) {
                 if (f.isLoadable(path)) {
-                    handler = f.create(random);
+                    handler = followTms ? followHandler(f, random) : f.create(random);
                     break;
                 }
             }
@@ -163,7 +179,96 @@ public class SoulLinkBridge {
         }
         if (handler instanceof SafeGen4RomHandler) ((SafeGen4RomHandler) handler).probeStatics();
         if (handler instanceof SafeGen5RomHandler) ((SafeGen5RomHandler) handler).probe();
+        if (followTms) ((TmFollow.Host) handler).setTmFollow(TmFollow.snapshot(handler));
         return handler;
+    }
+
+    /** The handler UPR's factory `f` would create, as souldew's subclass that hooks TmFollow in. */
+    private static RomHandler followHandler(RomHandler.Factory f, java.util.Random random) {
+        if (f instanceof com.dabomstew.pkrandom.romhandlers.Gen1RomHandler.Factory) return new FollowGen1(random);
+        if (f instanceof com.dabomstew.pkrandom.romhandlers.Gen2RomHandler.Factory) return new FollowGen2(random);
+        if (f instanceof com.dabomstew.pkrandom.romhandlers.Gen3RomHandler.Factory) return new FollowGen3(random);
+        if (f instanceof Gen6RomHandler.Factory) return new FollowGen6(random);
+        if (f instanceof Gen7RomHandler.Factory) return new FollowGen7(random);
+        throw new IllegalStateException("no TM hook for " + f.getClass().getName());
+    }
+
+    /** The TmFollow a handler was given (null: the option is off, or the handler isn't souldew's). */
+    static TmFollow tmFollowOf(RomHandler h) {
+        return h instanceof FollowHolder ? ((FollowHolder) h).follow() : null;
+    }
+
+    interface FollowHolder extends TmFollow.Host {
+        TmFollow follow();
+    }
+
+    // Gen 1–3 and 6–7: UPR's handler plus the hook (Gen 4/5 have it in SafeGen4/5RomHandler below)
+    static class FollowGen1 extends com.dabomstew.pkrandom.romhandlers.Gen1RomHandler implements FollowHolder {
+        private TmFollow follow;
+        FollowGen1(java.util.Random r) { super(r); }
+        public void setTmFollow(TmFollow f) { follow = f; }
+        public TmFollow follow() { return follow; }
+        @Override public void randomizeTMMoves(Settings s) { super.randomizeTMMoves(s); if (follow != null) follow.apply(this, s); }
+    }
+
+    static class FollowGen2 extends com.dabomstew.pkrandom.romhandlers.Gen2RomHandler implements FollowHolder {
+        private TmFollow follow;
+        FollowGen2(java.util.Random r) { super(r); }
+        public void setTmFollow(TmFollow f) { follow = f; }
+        public TmFollow follow() { return follow; }
+        @Override public void randomizeTMMoves(Settings s) { super.randomizeTMMoves(s); if (follow != null) follow.apply(this, s); }
+    }
+
+    static class FollowGen3 extends com.dabomstew.pkrandom.romhandlers.Gen3RomHandler implements FollowHolder {
+        private TmFollow follow;
+        FollowGen3(java.util.Random r) { super(r); }
+        public void setTmFollow(TmFollow f) { follow = f; }
+        public TmFollow follow() { return follow; }
+        @Override public void randomizeTMMoves(Settings s) { super.randomizeTMMoves(s); if (follow != null) follow.apply(this, s); }
+    }
+
+    // (Gen 6 loads through this class with and without the TM option: it also keeps the Cave of Origin's legendary, #89)
+    static class FollowGen6 extends Gen6RomHandler implements FollowHolder {
+        private TmFollow follow;
+        FollowGen6(java.util.Random r) { super(r); }
+        public void setTmFollow(TmFollow f) { follow = f; }
+        public TmFollow follow() { return follow; }
+        @Override public void randomizeTMMoves(Settings s) { super.randomizeTMMoves(s); if (follow != null) follow.apply(this, s); }
+        @Override public boolean setStaticPokemon(List<StaticEncounter> statics) { return super.setStaticPokemon(keepCaveOfOrigin(this, statics)); }
+    }
+
+    /**
+     * Omega Ruby / Alpha Sapphire (#89): the legendary of the Cave of Origin – Groudon in Omega Ruby, Kyogre in Alpha
+     * Sapphire (the 382/383 among UPR's MainGameLegendaries) – stays as it is. UPR only fixes the scripted scene of
+     * Rayquaza (fixRayquazaORAS); with another Pokémon in the cave the screen stays black. Like the Gen 4/5 guard in
+     * forRom, but for this one static only: its entry (with the ones linked to it) comes back from the game's own list
+     * when the species was changed – levels and every other static are written as given. Draws no random numbers, so a
+     * seed randomizes everything else the same. X/Y (no 382/383 there): the list as it is.
+     */
+    static List<StaticEncounter> keepCaveOfOrigin(RomHandler h, List<StaticEncounter> statics) {
+        if (!h.hasMainGameLegendaries()) return statics;
+        List<Integer> cave = new ArrayList<Integer>();
+        for (int n : h.getMainGameLegendaries()) if (n == 382 || n == 383) cave.add(n);
+        if (cave.isEmpty()) return statics;
+        List<StaticEncounter> original = h.getStaticPokemon();
+        if (original.size() != statics.size()) return statics;
+        List<StaticEncounter> out = new ArrayList<StaticEncounter>(statics);
+        for (int i = 0; i < out.size(); i++) {
+            StaticEncounter o = original.get(i);
+            StaticEncounter n = out.get(i);
+            if (o.pkmn == null || !cave.contains(o.pkmn.number)) continue;
+            if (n.pkmn != null && n.pkmn.number == o.pkmn.number && n.forme == o.forme) continue;
+            out.set(i, o);
+        }
+        return out;
+    }
+
+    static class FollowGen7 extends Gen7RomHandler implements FollowHolder {
+        private TmFollow follow;
+        FollowGen7(java.util.Random r) { super(r); }
+        public void setTmFollow(TmFollow f) { follow = f; }
+        public TmFollow follow() { return follow; }
+        @Override public void randomizeTMMoves(Settings s) { super.randomizeTMMoves(s); if (follow != null) follow.apply(this, s); }
     }
 
     /**
@@ -173,7 +278,8 @@ public class SoulLinkBridge {
      * "Index 1286 out of bounds for length 1268" on every build) is then known before the player builds a run.
      */
     private static void info(String rom, String settingsFile, long seed) throws Exception {
-        RomHandler h = load(rom);
+        Map<String, String> props = settingsFile == null ? null : readProps(settingsFile);
+        RomHandler h = load(rom, props != null && takeFollowTms(props));
         StringBuilder sb = new StringBuilder("{");
         sb.append("\"romName\":").append(json(h.getROMName())).append(',');
         sb.append("\"romCode\":").append(json(h.getROMCode())).append(',');
@@ -188,6 +294,10 @@ public class SoulLinkBridge {
         boolean statics5Broken = h instanceof SafeGen5RomHandler && ((SafeGen5RomHandler) h).staticsBroken;
         sb.append("\"introScriptFixes\":").append(safe4 ? ((SafeGen4RomHandler) h).marillEntriesRemoved : 0).append(',');
         sb.append("\"staticsSupported\":").append(safe4 ? !((SafeGen4RomHandler) h).staticsBroken : !statics5Broken && h.canChangeStaticPokemon()).append(',');
+        SafeGen5RomHandler g5 = h instanceof SafeGen5RomHandler ? (SafeGen5RomHandler) h : null;
+        sb.append("\"startersSupported\":").append(g5 == null || !g5.startersBroken).append(',');
+        sb.append("\"tutorsSupported\":").append(g5 == null || !g5.tutorsBroken).append(',');
+        sb.append("\"shopsSupported\":").append(g5 == null || !g5.shopsBroken).append(',');
         sb.append("\"fairyInGame\":").append(h.typeInGame(com.dabomstew.pkrandom.pokemon.Type.FAIRY)).append(',');
         int available = h.miscTweaksAvailable();
         sb.append("\"miscTweaks\":[");
@@ -208,15 +318,58 @@ public class SoulLinkBridge {
         }
         sb.append(']');
         // (last: the trial changes the loaded game's data)
-        if (settingsFile != null && !(h instanceof Abstract3DSRomHandler)) sb.append(",\"trial\":").append(json(trial(h, settingsFile, seed)));
+        if (props != null && !(h instanceof Abstract3DSRomHandler)) sb.append(",\"trial\":").append(json(trial(h, props, seed)));
         sb.append('}');
         System.out.println("@@JSON " + sb);
     }
 
-    /** A randomization that writes nothing (see info): null when it went through, else the exception's class name. */
-    private static String trial(RomHandler h, String settingsFile, long seed) {
+    /**
+     * The game's wild encounters as they are in the file, nothing changed or written – for the Type lottery challenge
+     * mode (server/lib/wildtypes.mjs): every encounter set's name and its slots [species, min level, max level], and
+     * each Pokémon's types in this game.
+     */
+    private static void wild(String rom) throws Exception {
+        RomHandler h = load(rom, false);
+        StringBuilder sb = new StringBuilder("{\"encounters\":[");
+        List<EncounterSet> sets = new ArrayList<EncounterSet>();
         try {
-            Settings settings = forRom(h, readSettings(settingsFile));
+            sets = h.getEncounters(true);
+        } catch (Exception ignored) {
+        }
+        boolean first = true;
+        java.util.Set<Pokemon> seen = new java.util.LinkedHashSet<Pokemon>();
+        for (EncounterSet es : sets) {
+            if (!first) sb.append(',');
+            first = false;
+            sb.append("{\"area\":").append(json(es.displayName)).append(",\"slots\":[");
+            boolean f2 = true;
+            for (Encounter enc : es.encounters) {
+                if (enc.pokemon == null) continue;
+                seen.add(enc.pokemon);
+                if (!f2) sb.append(',');
+                f2 = false;
+                sb.append('[').append(enc.pokemon.number).append(',').append(enc.level).append(',').append(Math.max(enc.level, enc.maxLevel)).append(']');
+            }
+            sb.append("]}");
+        }
+        sb.append("],\"types\":{");
+        first = true;
+        for (Pokemon p : seen) {
+            if (p.formeNumber > 0) continue;
+            if (!first) sb.append(',');
+            first = false;
+            sb.append('"').append(p.number).append("\":[").append(json(p.primaryType == null ? null : p.primaryType.name()));
+            if (p.secondaryType != null) sb.append(',').append(json(p.secondaryType.name()));
+            sb.append(']');
+        }
+        sb.append("}}");
+        System.out.println("@@JSON " + sb);
+    }
+
+    /** A randomization that writes nothing (see info): null when it went through, else the exception's class name. */
+    private static String trial(RomHandler h, Map<String, String> props, long seed) {
+        try {
+            Settings settings = forRom(h, readSettings(props));
             PrintStream log = new PrintStream(new ByteArrayOutputStream(), true, "UTF-8");
             // saveAsDirectory: Gen 1–5 handlers then save nothing – the write-back into the game's data that saving
             // does first (stats, moves …) is called by hand, in memory
@@ -281,7 +434,14 @@ public class SoulLinkBridge {
         return String.valueOf(mt.getValue());
     }
 
-    private static Settings readSettings(String file) throws Exception {
+    static final String FOLLOW_TMS = "@tmsFollowMoves";
+
+    /** @tmsFollowMoves=true – taken out of `props` (it's no UPR field). */
+    static boolean takeFollowTms(Map<String, String> props) {
+        return Boolean.parseBoolean(props.remove(FOLLOW_TMS));
+    }
+
+    private static Map<String, String> readProps(String file) throws Exception {
         Map<String, String> props = new LinkedHashMap<String, String>();
         BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8));
         String line;
@@ -293,7 +453,11 @@ public class SoulLinkBridge {
             props.put(line.substring(0, eq).trim(), line.substring(eq + 1).trim());
         }
         r.close();
+        return props;
+    }
 
+    private static Settings readSettings(Map<String, String> input) throws Exception {
+        Map<String, String> props = new LinkedHashMap<String, String>(input);
         Settings s;
         String base = props.remove("@base");
         if (base != null && !base.isEmpty()) {
@@ -373,6 +537,12 @@ public class SoulLinkBridge {
         return Enum.valueOf((Class) t, v);
     }
 
+    private static void setField(Settings s, String name, Object value) throws ReflectiveOperationException {
+        Field f = Settings.class.getDeclaredField(name);
+        f.setAccessible(true);
+        f.set(s, value);
+    }
+
     /** Settings made ready for the loaded game – the same for a build and a trial run. */
     private static Settings forRom(RomHandler h, Settings settings) throws Exception {
         settings.setRomName(h.getROMName());
@@ -384,6 +554,21 @@ public class SoulLinkBridge {
             f.set(settings, Settings.StaticPokemonMod.UNCHANGED);
             System.out.println("@@WARN " + json("Static Pokemon cannot be randomized in this ROM hack (scripts differ from vanilla) - left unchanged"));
         }
+        if (h instanceof SafeGen5RomHandler) {
+            SafeGen5RomHandler g5 = (SafeGen5RomHandler) h;
+            if (g5.startersBroken && settings.getStartersMod() != Settings.StartersMod.UNCHANGED) {
+                setField(settings, "startersMod", Settings.StartersMod.UNCHANGED);
+                System.out.println("@@WARN " + json("Starters cannot be randomized in this ROM hack (its intro script differs from vanilla) - left unchanged"));
+            }
+            if (g5.tutorsBroken && settings.getMoveTutorMovesMod() != Settings.MoveTutorMovesMod.UNCHANGED) {
+                setField(settings, "moveTutorMovesMod", Settings.MoveTutorMovesMod.UNCHANGED);
+                System.out.println("@@WARN " + json("Move tutors cannot be randomized in this ROM hack (their table isn't where the randomizer writes it) - left unchanged"));
+            }
+            if (g5.shopsBroken && settings.getShopItemsMod() != Settings.ShopItemsMod.UNCHANGED) {
+                setField(settings, "shopItemsMod", Settings.ShopItemsMod.UNCHANGED);
+                System.out.println("@@WARN " + json("Shop items cannot be randomized in this ROM hack (its shop code differs from vanilla) - left unchanged"));
+            }
+        }
         Settings.TweakForROMFeedback fb = settings.tweakForRom(h);
         if (fb.isChangedStarter()) System.out.println("@@WARN " + json("Custom starters were adjusted for this ROM"));
         if (fb.isRemovedCodeTweaks()) System.out.println("@@WARN " + json("Some code tweaks are not supported by this ROM and were removed"));
@@ -391,8 +576,10 @@ public class SoulLinkBridge {
     }
 
     private static void randomize(String rom, String out, String settingsFile, long seed, String logFile, String jsonFile) throws Exception {
-        Settings settings = readSettings(settingsFile);
-        RomHandler h = load(rom);
+        Map<String, String> props = readProps(settingsFile);
+        boolean followTms = takeFollowTms(props);
+        Settings settings = readSettings(props);
+        RomHandler h = load(rom, followTms);
         forRom(h, settings);
         System.out.println("@@SETTINGS " + json(settings.toString()));
 
@@ -402,6 +589,17 @@ public class SoulLinkBridge {
         PrintStream log = new PrintStream(logBytes, true, "UTF-8");
         // (false: one file – a .nds/.gba/… or, for a 3DS game, a rebuilt .cxi – never a LayeredFS folder)
         int check = new Randomizer(settings, h, bundle, false).randomize(new File(out).getAbsolutePath(), log, seed);
+        TmFollow follow = tmFollowOf(h);
+        if (follow != null) {
+            if (!follow.applied) {
+                // UPR only picks new TM moves with "TM moves: random" (and not with "Metronome only")
+                System.out.println("@@WARN " + json("TM compatibility can only follow the TM moves when the TM moves are random - left unchanged"));
+            } else {
+                log.println("--TM Compatibility Follows The TM Moves--");
+                for (String line : follow.report) log.println(line);
+                log.println();
+            }
+        }
         log.close();
         FileOutputStream lf = new FileOutputStream(logFile);
         lf.write(logBytes.toByteArray());
@@ -517,7 +715,12 @@ public class SoulLinkBridge {
      * past the end of a file (Definitive HeartGold does this). Reading them then throws, and
      * Randomizer.randomize() always reads them. We detect that once and treat statics as unavailable.
      */
-    static class SafeGen4RomHandler extends Gen4RomHandler {
+    static class SafeGen4RomHandler extends Gen4RomHandler implements FollowHolder {
+
+        private TmFollow follow;
+        public void setTmFollow(TmFollow f) { follow = f; }
+        public TmFollow follow() { return follow; }
+        @Override public void randomizeTMMoves(Settings s) { super.randomizeTMMoves(s); if (follow != null) follow.apply(this, s); }
         boolean staticsBroken;
 
         SafeGen4RomHandler(java.util.Random random) {
@@ -600,10 +803,34 @@ public class SoulLinkBridge {
      * used for such a ROM, and on saving Fairy goes back out as 17 (UPR's own writer would turn it into Normal).
      * Static encounters whose scripts the hack rewrote are treated like in Gen 4: unavailable instead of a crash.
      */
-    static class SafeGen5RomHandler extends Gen5RomHandler {
+    static class SafeGen5RomHandler extends Gen5RomHandler implements FollowHolder {
+
+        private TmFollow follow;
+        public void setTmFollow(TmFollow f) { follow = f; }
+        public TmFollow follow() { return follow; }
+        @Override public void randomizeTMMoves(Settings s) { super.randomizeTMMoves(s); if (follow != null) follow.apply(this, s); }
         static final int FAIRY_BYTE = 17;
         boolean staticsBroken;
         boolean fairy;
+        /**
+         * UPR writes the starters into a script file at fixed offsets (StarterOffsets1–3 – Black 2: script 854, the
+         * new game's intro) and its "National Pokédex from the start" tweak patches that script's retail bytes (an
+         * IPS). A ROM hack with its own intro script (Blaze Black 2 Redux) got garbage written into it: the game went
+         * black in the intro, before the name entry (#43). Starters are where UPR expects them when every offset of a
+         * starter holds the same Pokémon.
+         */
+        boolean startersBroken;
+        /** The National Pokédex tweak's script may not be the retail one (a modified ROM where it can't be checked). */
+        boolean natDexScriptUnknown;
+        /** "Fastest text" patches the main program at fixed offsets (an IPS): only on the retail main program. */
+        boolean arm9Changed;
+        /**
+         * Move tutors (Black 2 / White 2): UPR writes the 60 tutor moves into an overlay at a fixed offset – only where
+         * that overlay is the retail one or the table there reads as tutor moves (1…559, 12 bytes apart).
+         */
+        boolean tutorsBroken;
+        /** Shops (Black / White): UPR writes the shop lists into an overlay at fixed offsets – only into the retail one. */
+        boolean shopsBroken;
 
         SafeGen5RomHandler(java.util.Random random) {
             super(random);
@@ -628,6 +855,127 @@ public class SoulLinkBridge {
             } catch (RuntimeException e) {
                 staticsBroken = true;
             }
+            Integer starterFile = null;
+            try {
+                starterFile = startersFile();
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                startersBroken = true;
+            }
+            // the tweak's script: retail when the whole ROM is (UPR's checksums), or when it is the starters' script and
+            // those are where UPR expects them; else unknown – the tweak isn't offered
+            try {
+                Object entry = field("romEntry");
+                Field nums = entry.getClass().getDeclaredField("numbers");
+                nums.setAccessible(true);
+                Object natDex = ((Map<?, ?>) nums.get(entry)).get("NationalDexScriptOffset");
+                natDexScriptUnknown = !isRomValid() && (startersBroken || starterFile == null || !starterFile.equals(natDex));
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                natDexScriptUnknown = !isRomValid();
+            }
+            try {
+                Object entry = field("romEntry");
+                arm9Changed = ((Long) field("actualArm9CRC32")).longValue() != ((Long) entryField(entry, "arm9ExpectedCRC32")).longValue();
+                Map<?, ?> nums = (Map<?, ?>) entryField(entry, "numbers");
+                if (hasMoveTutors()) {
+                    int ovl = (Integer) nums.get("MoveTutorOvlNumber");
+                    tutorsBroken = !overlayRetail(entry, ovl) && !tutorTable(readOverlay(ovl), (Integer) nums.get("MoveTutorDataOffset"));
+                }
+                if (entryField(entry, "romType").equals(Gen5Constants.Type_BW) && nums.get("ShopItemOvlNumber") != null) {
+                    shopsBroken = !overlayRetail(entry, (Integer) nums.get("ShopItemOvlNumber"));
+                }
+            } catch (ReflectiveOperationException | java.io.IOException | RuntimeException e) {
+                arm9Changed = !isRomValid();
+                tutorsBroken = !isRomValid() && hasMoveTutors();
+                shopsBroken = !isRomValid();
+            }
+        }
+
+        private static Object entryField(Object entry, String name) throws ReflectiveOperationException {
+            Field f = entry.getClass().getDeclaredField(name);
+            f.setAccessible(true);
+            return f.get(entry);
+        }
+
+        /** Is overlay `ovl` the retail one (UPR's checksum of the game it knows)? */
+        private boolean overlayRetail(Object entry, int ovl) throws ReflectiveOperationException {
+            Long want = (Long) ((Map<?, ?>) entryField(entry, "overlayExpectedCRC32s")).get(ovl);
+            Long have = (Long) ((Map<?, ?>) field("actualOverlayCRC32s")).get(ovl);
+            return want != null && want.equals(have);
+        }
+
+        /** 60 tutor entries of 12 bytes from `at`, each starting with a move (1…559). */
+        private static boolean tutorTable(byte[] ovl, Integer at) {
+            if (at == null || at < 0 || at + 60 * 12 > ovl.length) return false;
+            for (int i = 0; i < 60; i++) {
+                int m = (ovl[at + i * 12] & 0xff) | ((ovl[at + i * 12 + 1] & 0xff) << 8);
+                if (m < 1 || m > Gen5Constants.moveCount) return false;
+            }
+            return true;
+        }
+
+        @Override
+        public void setMoveTutorMoves(List<Integer> moves) {
+            if (!tutorsBroken) super.setMoveTutorMoves(moves);
+        }
+
+        @Override
+        public void setShopItems(Map<Integer, com.dabomstew.pkrandom.pokemon.Shop> shops) {
+            if (!shopsBroken) super.setShopItems(shops);
+        }
+
+        /**
+         * The script file the starters are in (null: this game has no starter offsets) – throws when an offset is outside
+         * its file or the offsets of a starter don't all hold the same Pokémon (1…649).
+         */
+        private Integer startersFile() throws ReflectiveOperationException {
+            Object entry = field("romEntry");
+            Field f = entry.getClass().getDeclaredField("offsetArrayEntries");
+            f.setAccessible(true);
+            Map<?, ?> offsets = (Map<?, ?>) f.get(entry);
+            NARCArchive scripts = (NARCArchive) field("scriptNarc");
+            Integer file = null;
+            for (int i = 1; i <= 3; i++) {
+                Object[] list = (Object[]) offsets.get("StarterOffsets" + i);
+                if (list == null) return file;
+                int species = -1;
+                for (Object o : list) {
+                    Field ef = o.getClass().getDeclaredField("entry");
+                    Field of = o.getClass().getDeclaredField("offset");
+                    ef.setAccessible(true);
+                    of.setAccessible(true);
+                    int e = ef.getInt(o);
+                    int off = of.getInt(o);
+                    byte[] d = scripts.files.get(e);
+                    if (off < 0 || off + 2 > d.length) throw new IllegalStateException("starter offset outside the script");
+                    int v = (d[off] & 0xff) | ((d[off + 1] & 0xff) << 8);
+                    if (v < 1 || v > Gen5Constants.pokemonCount || (species >= 0 && v != species)) throw new IllegalStateException("not the starters");
+                    species = v;
+                    if (file == null) file = e;
+                }
+            }
+            return file;
+        }
+
+        @Override
+        public boolean setStarters(List<Pokemon> starters) {
+            if (startersBroken) return true; // (the hack's starters stay)
+            return super.setStarters(starters);
+        }
+
+        /** The tweaks that patch retail code or scripts at fixed places aren't offered where those aren't retail. */
+        @Override
+        public int miscTweaksAvailable() {
+            int v = super.miscTweaksAvailable();
+            if (natDexScriptUnknown) v &= ~MiscTweak.NATIONAL_DEX_AT_START.getValue();
+            if (arm9Changed) v &= ~MiscTweak.FASTEST_TEXT.getValue();
+            return v;
+        }
+
+        @Override
+        public void applyMiscTweak(MiscTweak tweak) {
+            if (tweak == MiscTweak.NATIONAL_DEX_AT_START && natDexScriptUnknown) return;
+            if (tweak == MiscTweak.FASTEST_TEXT && arm9Changed) return;
+            super.applyMiscTweak(tweak);
         }
 
         @Override

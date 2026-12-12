@@ -29,7 +29,7 @@ function helper() {
 
   async function setup(romSrc, header) {
     const j = (f) => fetch(`/shared/data/${f}`).then((r) => r.json());
-    const [parse, location, romwram, romloc, routes] = await Promise.all([import('/shared/live/parse.mjs'), import('/shared/live/location.mjs'), import('/shared/live/romwram.mjs'), fetch(`/api/rom/locations?src=${encodeURIComponent(romSrc)}`).then((r) => r.json()), import('/shared/routes.mjs')]);
+    const [parse, location, romwram, romloc, routes, selfcheck] = await Promise.all([import('/shared/live/parse.mjs'), import('/shared/live/location.mjs'), import('/shared/live/romwram.mjs'), fetch(`/api/rom/locations?src=${encodeURIComponent(romSrc)}`).then((r) => r.json()), import('/shared/routes.mjs'), import('/shared/live/selfcheck.mjs')]);
     const [charsetGen1, charsetGen2, charsetGen3, gen1Index, gen3Index, gen4, addresses, maps, loc2, loc3, api] = await Promise.all(
       ['charset_gen1.json', 'charset_gen2.json', 'charset_gen3.json', 'gen1_index_to_dex.json', 'gen3_index_to_dex.json', 'gen4.json', 'addresses.json', 'maps.json', 'locations_gen2_crystal.json', 'locations_gen3.json', 'pokeapi.json'].map(j));
     const T0 = new parse.LiveTables({ charsetGen1, charsetGen2, charsetGen3, gen1Index, gen3Index, gen4 });
@@ -39,12 +39,15 @@ function helper() {
     // an expanded GBA engine: the team searched for, the place through SaveBlock1 (as web/views/play.mjs does)
     // (or a decomp hack whose RAM moved: romloc.mjs gen3RamMoved)
     const expanded = found?.gen === 3 && (romloc?.species?.engine === 'expanded' || !!romloc?.data?.maps3?.moved);
-    const entry = wram ? { ...romwram.shiftEntry(found, wram), wram } : expanded ? parse.expandedEntry(found, romloc?.data?.maps3, romloc?.items?.names) : found;
+    // (Game Boy: the entry as the ROM's own data confirms it, as the play view takes it – romwram.mjs gbLiveEntry: a
+    // hack's moved RAM, another language only with what its code confirms)
+    const entry = found?.gen <= 2 ? romwram.gbLiveEntry(found, romloc, addresses).entry : expanded ? parse.expandedEntry(found, romloc?.data?.maps3, romloc?.items?.names) : found;
     const species = romloc?.species || null;
     // what the play view does (web/views/play.mjs): a GBA ROM's own species table – for an expanded engine also its own
     // item names and move numbers (server/lib/romloc.mjs ownTables3)
     // (and the ROM's types and badge flags: the battle's current types, Gen 3 badges)
-    const T = (entry?.gen === 3 && species ? T0.withSpecies(species, romloc) : T0).withRom(romloc);
+    // (and a DS hack with a game code of its own: its Pokémon past 649 by its own names – shared/hackprofiles.mjs)
+    const T = ((entry?.gen === 3 || entry?.hack) && species ? T0.withSpecies(species, romloc) : T0).withRom(romloc);
     // the app's own run logic (web/lib/run.mjs): every team read goes into a solo Nuzlocke document like the play view's
     // snapshots do – a new catch is filed under its area, named like the place sign names it
     let run = null;
@@ -62,7 +65,9 @@ function helper() {
     } catch (err) {
       run = { error: String(err?.message || err) };
     }
-    ctx = { run, parse, location, routes, romloc, data: names, T, T0, entry, maps, tables: { maps, loc2, loc3, gen4 }, rom: romloc?.data || null, species, hack: entry?.gen === 3 && species?.engine === 'expanded' && !species?.map, names: api.names.en, state: {}, rawState: {}, header };
+    // (the play view's self-check over every read the plan makes – shared/live/selfcheck.mjs: a check's `selfcheck` says
+    // whether souldew's own checks would have called anything "unsure" by then)
+    ctx = { run, parse, location, routes, romloc, data: names, T, T0, entry, maps, tables: { maps, loc2, loc3, gen4 }, rom: romloc?.data || null, species, hack: entry?.gen === 3 && species?.engine === 'expanded' && !species?.map, names: api.names.en, state: {}, rawState: {}, header, selfcheck, self: new selfcheck.SelfCheck(), selfFails: [] };
     return {
       entry: entry?.id || null,
       vanilla: romloc?.vanilla ?? null,
@@ -91,6 +96,23 @@ function helper() {
     return { gen: r.gen, id: r.id, map: r.map, romName: r.romName ?? null, table: table || null, shown: shown || null };
   }
 
+  /** One read into the self-check (the play view's SelfCheck), with what the readers left in the state. */
+  function noteSelf(res) {
+    const c = ctx.selfcheck.takeChecks(ctx.state);
+    const v = ctx.selfcheck.partyVerdict(res, c);
+    ctx.self.see('party', v);
+    if (v && !v.ok) ctx.selfFails.push({ feature: 'party', why: v.why, strong: !!v.strong });
+    // (every read so far: how many failed, how many of them as a misread the checks can tell – stats no Pokémon has)
+    ctx.selfCount = ctx.selfCount || { reads: 0, failed: 0, strong: 0 };
+    if (v) ctx.selfCount.reads++;
+    if (v && !v.ok) ctx.selfCount.failed++;
+    if (v?.strong) ctx.selfCount.strong++;
+    if (c?.location) {
+      ctx.self.see('location', c.location.ok ? { ok: true } : { ok: false, why: c.location.why });
+      if (!c.location.ok) ctx.selfFails.push({ feature: 'location', why: c.location.why });
+    }
+  }
+
   function team(raw = false) {
     const { parse, entry, state } = ctx;
     if (!entry) return { error: 'no entry' };
@@ -100,6 +122,7 @@ function helper() {
     let res = null;
     for (let i = 0; i < 4; i++) {
       res = parse.readLiveParty(entry, e.read, T, raw ? ctx.rawState : state);
+      if (!raw) noteSelf(res);
       if (!res?.torn) break;
     }
     if (!res) return null;
@@ -108,12 +131,19 @@ function helper() {
     // (the play view reads every 0.7 s and the DS battle search runs in 1 MB steps: a check gives it a few steps)
     let fight = null;
     for (let i = 0; i < (entry.gen >= 4 ? 6 : 1) && !fight?.enemy; i++) fight = parse.readLiveBattle(entry, e.read, T, raw ? ctx.rawState : state, res.party);
+    if (!raw && fight?.enemy) {
+      const b = ctx.selfcheck.battleOk(fight, entry.gen);
+      ctx.self.see('battle', b.ok ? { ok: true } : { ok: false, why: b.why });
+      if (!b.ok) ctx.selfFails.push({ feature: 'battle', why: b.why });
+    }
     return {
       // the HP the play view shows: in battle the battle copy's (withBattleHp), the party struct lags there
       // (itemLabel: the name the play view would show – '' for an item it can't name)
       party: parse.withBattleHp(res.party, fight).map((m) => ({ species: m.species, name: name(m.species), nickname: m.nickname, level: m.level, hp: m.hp, maxHp: m.maxHp, status: m.status, metLocation: m.metLocation ?? null, metLevel: m.metLevel ?? null, isEgg: !!m.isEgg, key: m.key, item: m.item || 0, ...(m.itemName ? { itemName: m.itemName } : {}), itemLabel: m.item ? (m.itemOwn ? m.itemName || '' : ctx.data?.itemName?.(m.item, entry.gen) || '') : '', moves: m.moves || [] })),
       boxes: Array.isArray(res.boxes) ? res.boxes.length : null,
+      ...(Array.isArray(res.box) ? { box: res.box.map((m) => ({ species: m.species, level: m.level, nickname: m.nickname, key: m.key })) } : {}),
       badges: res.badges ?? null,
+      ...(raw ? {} : { selfcheck: { ...ctx.self.status(), fails: ctx.selfFails.splice(0).slice(-5), count: { ...ctx.selfCount } } }),
       battle: fight ? { kind: fight.kind, enemy: fight.enemy ? { species: fight.enemy.species, name: name(fight.enemy.species), level: fight.enemy.level, hp: fight.enemy.hp, maxHp: fight.enemy.maxHp, moves: fight.enemy.moves || [], ...(fight.enemy.types ? { types: fight.enemy.types } : {}), ...(fight.enemy.status !== undefined ? { status: fight.enemy.status } : {}), ...(fight.enemy.catchRate ? { catchRate: fight.enemy.catchRate } : {}) } : null, active: fight.active || null, ...(fight.balls ? { balls: fight.balls } : {}) } : null,
     };
   }
@@ -129,7 +159,7 @@ function helper() {
         const fight = ctx.parse.readLiveBattle(ctx.entry, e.read, ctx.T, ctx.state, res.party);
         const p = place();
         const here = p?.shown ? { gen: p.gen, id: p.id, name: p.shown } : null; // (as the play view passes it)
-        const out = R.applySnapshot(doc, manifest, gen, 'p1', { source: 'live', party: ctx.parse.withBattleHp(res.party, fight), boxes: res.boxes || null, game: ctx.entry.id, here }, { battle: fight });
+        const out = R.applySnapshot(doc, manifest, gen, 'p1', { source: 'live', party: ctx.parse.withBattleHp(res.party, fight), boxes: res.boxes || null, ...(res.box ? { box: res.box } : {}), game: ctx.entry.id, here }, { battle: fight });
         for (const i of out.inbox || []) run.inbox = [...(run.inbox || []).filter((x) => x.key !== i.mon.key), { key: i.mon.key, species: i.mon.species, reason: i.reason, where: i.where }];
       }
       const encs = Object.entries(doc.scan('enc:')).map(([k, v]) => ({ area: k.replace(/:p1$/, ''), name: R.areaName(doc, manifest, k.replace(/:p1$/, '')), species: v.species, metLocation: v.metLocation ?? null, outcome: v.outcome }));
@@ -418,6 +448,94 @@ function helper() {
           shots.push(await shot(`fail-${log.length}`));
           break;
         }
+        continue;
+      } else if (s.do === 'cheats') {
+        // every cheat of the play screen (shared/live/cheats.mjs CHEATS) in this game, the way the play screen uses it
+        // (applyCheat – `untried`: also where it isn't checked yet; that's what this step is for), each amount in turn,
+        // checked through a read of its own afterwards: the bag (bagItems) – exactly that many more of the item, in the
+        // pocket it belongs in, nothing else in the bag changed, still there half a second later – and the money
+        await ensureRam();
+        const C = await import('/shared/live/cheats.mjs');
+        team(); // (the DS games find the bag through the party reader's state)
+        const ent = ctx.entry;
+        // (the fast player, as web/views/play.mjs doCheat: the host confirms each write, and the read-back reads the
+        // core's memory after it – e.fresh)
+        const fast = typeof e.fresh === 'function' && typeof e.writeChecked === 'function';
+        const mem = { read: e.read, write: fast ? e.writeChecked : e.write, ...(fast ? { fresh: e.fresh } : {}) };
+        const bag = () => C.bagItems(ent, e.read, ctx.state);
+        const gen = ent?.gen;
+        const count = (b, item) => (b || []).filter((x) => x.item === item).reduce((a, x) => a + x.count, 0);
+        const rest = (b, item) => JSON.stringify((b || []).filter((x) => x.item !== item).map((x) => [x.pocket, x.item, x.count]).sort());
+        const want = (c) => (gen === 1 ? null : c.pocket === 'balls' ? (gen <= 4 ? 'balls' : 'items') : c.pocket === 'items' ? 'items' : gen <= 3 ? 'items' : 'medicine');
+        const res = { entry: ent?.id || null, layout: C.bagLayoutKey(ent), checked: C.checkedLive(ent), moneyChecked: C.moneySupported(ent), fast, cheats: {}, failed: [] };
+        // `s.busy` (Gen 3): with the start menu open a cheat is refused ('busy') and nothing is written; closed again,
+        // the cheats below run as usual
+        if (s.busy && gen === 3) {
+          await press(['START']);
+          await frames(60);
+          const b0 = bag();
+          const m0 = await C.readMoneyFor(ent, e.read, ctx.state, { untried: true });
+          const idle = C.cheatIdle(ent, e.read);
+          const item = await C.applyCheat('rareCandy', ent, mem, ctx.state, { amount: 1, untried: true });
+          const money = await C.applyCheat('money', ent, mem, ctx.state, { amount: 1000, untried: true });
+          await frames(30);
+          const b1 = bag();
+          const m1 = await C.readMoneyFor(ent, e.read, ctx.state, { untried: true });
+          const p = await shot('busy-menu');
+          if (p) shots.push(p);
+          await press(['B']);
+          await frames(90);
+          const idleAfter = C.cheatIdle(ent, e.read);
+          const same = !!b0 && JSON.stringify(b0) === JSON.stringify(b1) && m0 === m1;
+          res.busy = { idle, item, money, same, idleAfter, ok: !idle && item.error === 'busy' && money.error === 'busy' && same && idleAfter };
+          if (!res.busy.ok) res.failed.push('busy');
+        }
+        for (const [id, c] of Object.entries(C.CHEATS)) {
+          if (!C.cheatSupported(ent, id, { untried: true })) {
+            res.cheats[id] = { skipped: 'unsupported' };
+            continue;
+          }
+          const runs = [];
+          if (c.money) {
+            for (const amount of s.money || [1000, 10000, 100000, 'max', 1000]) {
+              const before = await C.readMoneyFor(ent, e.read, ctx.state, { untried: true });
+              const r = await C.applyCheat(id, ent, mem, ctx.state, { amount, untried: true });
+              await frames(30);
+              const after = await C.readMoneyFor(ent, e.read, ctx.state, { untried: true });
+              const ok = r.ok ? r.before === before && r.after === after && after === (amount === 'max' ? C.MONEY_MAX : Math.min(C.MONEY_MAX, before + amount))
+                : r.error === 'max' && before === C.MONEY_MAX && after === before;
+              runs.push({ amount, before, after, r, ok });
+            }
+          } else {
+            const item = c.items[gen];
+            for (const amount of s.amounts || [1, 10, 99, 999, 1]) {
+              const b0 = bag();
+              const r = await C.applyCheat(id, ent, mem, ctx.state, { amount, untried: true });
+              await frames(30);
+              const b1 = bag();
+              const n0 = count(b0, item);
+              const n1 = count(b1, item);
+              const pockets = [...new Set((b1 || []).filter((x) => x.item === item).map((x) => x.pocket))];
+              const cap = gen <= 3 ? 99 : 999;
+              // (a DS bag with nothing in it yet doesn't read as a bag here – bagItems is the gifts' reader –: an empty one before)
+              const ok = (!!b0 || r.before === 0) && !!b1 && rest(b0 || [], item) === rest(b1, item) && (r.ok
+                ? n1 - n0 === r.added && r.after === n1 && n1 === Math.min(cap, n0 + Math.min(999, amount)) && pockets.length === 1 && pockets[0] === want(c)
+                : r.error === 'max' && n0 === cap && n1 === n0);
+              runs.push({ amount, n0, n1, pockets, r, ok });
+            }
+          }
+          res.cheats[id] = { runs, ok: runs.every((x) => x.ok) };
+          if (!res.cheats[id].ok) res.failed.push(id);
+        }
+        // the bag once more after a few seconds of the game running: nothing it took back
+        await frames(300);
+        res.bagAfter = bag();
+        res.moneyAfter = await C.readMoneyFor(ent, e.read, ctx.state, { untried: true });
+        if (gen >= 4) res.where = { saveBase: ctx.state.saveBase || null, partyAddr: ctx.state.partyAddr || null };
+        console.log(`[cheats] ${JSON.stringify({ entry: res.entry, layout: res.layout, failed: res.failed })}`);
+        log.push({ do: 'cheats', result: res, ok: !res.failed.length, required: s.required !== false });
+        const p = await shot('cheats');
+        if (p) shots.push(p);
         continue;
       } else if (s.do === 'log') {
         log.push({ do: 'log', name: s.name, value: new Function('read', 'place', 'team', 'ctx', `return (${s.expr});`)(e.read, place, team, ctx) });

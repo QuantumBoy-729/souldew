@@ -9,13 +9,20 @@
 // their RAM layout isn't the vanilla one either, so the live reader finds the party by searching for it and the map
 // through SaveBlock1 (shared/live/parse.mjs, location.mjs, web/views/play.mjs) – or says the hack isn't supported.
 
+import { hasMega, megaXY, hasAlola, formTypes } from '../forms.mjs';
+import { byteTable } from './charmap.mjs';
+import { listNdsFiles, ndsFile, parseNarc } from '../nds.mjs';
+import { gen5Messages } from './romloc.mjs';
+import { baseCodeOf } from '../hackprofiles.mjs';
+
 /** Gen 3 text → string (null when a byte isn't a character of the table). */
 function decode(rom, o, n, table) {
+  const tb = byteTable(table);
   let s = '';
   for (let k = 0; k < n; k++) {
     const c = rom[o + k];
     if (c === 0xff) return s;
-    const ch = table[c.toString(16).toUpperCase().padStart(2, '0')];
+    const ch = tb[c];
     if (ch === undefined || ch.length !== 1) return null;
     s += ch;
   }
@@ -55,6 +62,9 @@ export function gen3SpeciesNames(rom, charset) {
       for (let i = 1; o + (i + 1) * stride <= rom.length; i++) {
         const s = decode(rom, o + i * stride, stride, table);
         if (!okName(s)) break;
+        // a second table right behind this one (Pokémon Quetzal keeps another copy of its 1,528 names there): its
+        // "??????????" head ends this one – its Pokémon would be read as species the game doesn't have
+        if (names.length > 1 && s === '??????????' && decode(rom, o + (i + 1) * stride, stride, table) === names[0]) break;
         names.push(s);
       }
       if (names.length >= 380 && (!found || names.length > found.names.length - 1)) found = { offset: o, stride, names: ['', ...names] };
@@ -74,7 +84,13 @@ export function gen3SpeciesNames(rom, charset) {
  * (SPECIES_NONE) starts the field, the stride is where Bulbasaur's name follows. Species the build left out are
  * zeroed – an empty name (no Pokémon) – and the table ends at the first entry that is neither, or where a second
  * array of the same struct starts again with the first species. → { offset, stride, names } or null.
+ *
+ * A build can leave out whole generations (P_GEN_9_POKEMON off: 120 zeroed entries after Pecharunt's place) or its
+ * Megas – while every alternate form (the Megas, Primal Kyogre, the regional forms …) is numbered after the National
+ * Dex. A run of blanks therefore doesn't end the table as long as names follow it (MAX_GAP); it used to end after 16,
+ * and every form behind such a gap had no species: a caught Mega or Alolan form was no Pokémon to the live reader.
  */
+const MAX_GAP = 640; // (the Gen 6–9 Pokémon, 380 of them, and a few left-out forms)
 function speciesInfoNames(rom, o, table) {
   const field = (p) => {
     if (p + 13 > rom.length) return null;
@@ -93,7 +109,7 @@ function speciesInfoNames(rom, o, table) {
       if (s === null) break;
       if (i > 2 && s && s === names[1] && field(o + (i + 1) * stride) === names[2]) break; // a second array
       blanks = s ? 0 : blanks + 1;
-      if (blanks > 16) break;
+      if (blanks > MAX_GAP) break;
       names.push(s);
     }
     while (names.length > 1 && !names[names.length - 1]) names.pop();
@@ -111,7 +127,7 @@ export const nameKey = (s) => String(s || '').toUpperCase().replace(/♀/g, 'F')
  * the same lists in the other languages the games came out in (German, French, Spanish, Italian: a German ROM calls
  * Charmander "GLUMANDA"). A slot whose name is the vanilla Pokémon's – in any of these languages – keeps the vanilla
  * number; any other name is looked up by name (English first); a name no Pokémon has (a fakémon) is listed in
- * `unknown`, never mapped to a real one. → { map, unknown, changed }
+ * `unknown`, never mapped to a real one. → { map, unknown, changed, forms? } (`forms`: a named form – see formWord)
  */
 export function gen3SpeciesMap(names, vanilla, dexNames, otherNames = []) {
   const byKey = new Map();
@@ -138,8 +154,35 @@ export function gen3SpeciesMap(names, vanilla, dexNames, otherNames = []) {
   // Complete FireRed Upgrade names Unown's forms ("Unown B", Radical Red "UNOWNB"): they are Unown
   const unown = byKey.get('UNOWN');
   const form = (key) => (unown && /^UNOWN[A-Z]$/.test(key) ? unown : 0);
+  // The engines name an alternate form like its species ("Charizard" for both Megas – mapped above). A hack that names
+  // it with the form in front or behind ("Mega Lucario", "MegaChariz", "Alolan Vulpix"; "Vulpix-A" isn't one) is
+  // that species too, the form kept: { id, form } (Mega X 1 / Y 2 – which one the base stats tell when the name doesn’t –, every other Mega, Primal and Alolan form 1 –
+  // shared/forms.mjs; Galar, Hisui and Paldea forms are only their species)
+  const FORM_WORD = /^(MEGA|PRIMAL|ALOLAN?|GALAR(?:IAN)?|HISUI(?:AN)?|PALDEAN?)(.+)$|^(.+?)(MEGA[XY]?|PRIMAL|ALOLAN?|GALAR(?:IAN)?|HISUI(?:AN)?|PALDEAN?)$/;
+  const formWord = (key) => {
+    const m = FORM_WORD.exec(key);
+    const word = m && (m[1] || m[4]);
+    let rest = m && (m[2] || m[3]);
+    if (!rest) return null;
+    let xy = 0;
+    if (m[1] === 'MEGA' && /^.{4,}[XY]$/.test(rest) && !byKey.has(rest)) {
+      xy = rest.endsWith('X') ? 1 : 2;
+      rest = rest.slice(0, -1);
+    }
+    if (m[4]?.length === 5) xy = m[4].endsWith('X') ? 1 : 2; // ("…MEGAX")
+    if (rest.length < 4) return null;
+    // (a name that fills the game's field may be shortened, as above: "MegaChariz")
+    const hits = byKey.has(rest) ? new Set([byKey.get(rest)]) : key.length >= 10 && rest.length >= 5
+      ? new Set([...byKey.entries()].filter(([k]) => k[0] === rest[0] && k.length > rest.length && inOrder(rest, k)).map(([, v]) => v)) : new Set();
+    if (hits.size !== 1) return null;
+    const id = [...hits][0];
+    const w = word.replace(/[XY]$/, '').replace(/(IAN|AN)$/, '');
+    const f = w === 'MEGA' ? (megaXY(id) ? xy : hasMega(id) ? 1 : 0) : w === 'PRIMAL' ? (hasMega(id) ? 1 : 0) : w === 'ALOL' || w === 'ALOLA' ? 1 : 0;
+    return { id, form: f };
+  };
   const map = [0];
   const unknown = {};
+  const forms = {};
   let changed = 0;
   for (let i = 1; i < names.length; i++) {
     const v = vanilla[i] || 0;
@@ -153,12 +196,19 @@ export function gen3SpeciesMap(names, vanilla, dexNames, otherNames = []) {
       map[i] = 0;
       continue;
     }
-    const id = byKey.get(key) || abbreviated(key) || form(key) || 0;
+    let id = byKey.get(key) || abbreviated(key) || form(key) || 0;
+    if (!id) {
+      const f = formWord(key);
+      if (f) {
+        id = f.id;
+        if (f.form) forms[i] = f.form;
+      }
+    }
     map[i] = id;
     if (!id) unknown[i] = names[i];
     if (id !== v) changed++;
   }
-  return { map, unknown, changed };
+  return { map, unknown, changed, ...(Object.keys(forms).length ? { forms } : {}) };
 }
 
 /**
@@ -180,7 +230,77 @@ export function romSpecies(rom, opts = {}) {
     const m = gen3SpeciesMap(t.names, engine === 'expanded' ? [] : opts.gen3Index || [], opts.dexNames || [], opts.dexNamesOther || []);
     const out = { gen: 3, engine, count: t.names.length - 1, changed: m.changed, source };
     if (m.changed) Object.assign(out, { map: m.map, unknown: m.unknown });
+    if (m.forms) out.forms = m.forms;
     return out;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Species data of a Gen 5 ROM (Black, White, Black 2, White 2 – and a hack with a game code of its own that is one of
+ * them: shared/hackprofiles.mjs). The retail games keep the National Dex number in the Pokémon's data, 1–649; a hack
+ * that added the later Pokémon (Boundless Black 2: 1,025 of them, 710–1085 in an order of its own) numbers those its own
+ * way – read here by the names in the ROM's species text, never by number. The text bank is the one in a/0/0/2 whose
+ * names 1–649 are the National Dex's (Black 2: bank 90 – 687 entries, the ones after 649 Egg, Bad Egg and placeholders).
+ * `opts` = { dexNames, dexNamesOther } as for romSpecies. → { gen: 5, engine: 'vanilla' | 'expanded', count, changed,
+ * map?, unknown?, source } (`map` only when a number past 649 names a Pokémon) or null. Never throws.
+ */
+export function gen5Species(rom, opts = {}) {
+  try {
+    if (!rom || rom.length < 0x200) return null;
+    const code = baseCodeOf(String.fromCharCode(...rom.subarray(0x0c, 0x10))).slice(0, 3);
+    if (!/^IR[ABDE]$/.test(code)) return null;
+    const dex = opts.dexNames || [];
+    if (dex.length < 650) return null;
+    const files = listNdsFiles(rom);
+    const narc = ndsFile(rom, 'a/0/0/2', files);
+    if (!narc) return null;
+    const banks = parseNarc(narc);
+    const lists = [dex, ...(opts.dexNamesOther || [])];
+    const isDex = (i, n) => lists.some((l) => l?.[i] && nameKey(l[i]) === nameKey(n));
+    for (let b = 0; b < banks.length; b++) {
+      // (the games' text writes ♀ and ♂ as the private characters U+246E / U+246D – shown here as ⑮ / ⑭)
+      const names = gen5Messages(banks[b]).map((n) => n.replace(/\u246e/g, '♀').replace(/\u246d/g, '♂'));
+      if (names.length < 650) continue;
+      let same = 0;
+      for (let i = 1; i <= 649; i++) if (isDex(i, names[i])) same++;
+      // (fail closed: a bank that isn't the species names – or a hack that renamed most of them – maps nothing)
+      if (same < 640) continue;
+      while (names.length > 650 && !names[names.length - 1]) names.pop();
+      // 1–649 keep their numbers (the retail games' own); the rest by name – Egg, Bad Egg and blank slots are no Pokémon
+      const vanilla = Array.from({ length: 650 }, (_, i) => i);
+      const m = gen3SpeciesMap(names.map((n, i) => (i > 649 && /^(egg|bad egg)$/i.test(n.trim()) ? '' : n)), vanilla, dex, opts.dexNamesOther || []);
+      for (const k of Object.keys(m.unknown)) if (Number(k) > 649 && !nameKey(names[k])) delete m.unknown[k];
+      const mapped = m.map.filter((v, i) => i > 649 && v > 0).length;
+      const out = { gen: 5, engine: mapped ? 'expanded' : 'vanilla', count: names.length - 1, changed: m.changed, source: { msg: `a/0/0/2#${b}` } };
+      if (mapped) Object.assign(out, { map: m.map, unknown: m.unknown });
+      return out;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A Gen 5 hack's own item names (Boundless Black 2: 1,179 items, numbered its own way past Black 2's 638): the text bank
+ * in a/0/0/2 that names items 1–4 Master, Ultra, Great and Poké Ball and has more entries than the retail games' 639.
+ * → names by the game's item number, or null (a retail game – its numbers are the app's own – or no such bank).
+ */
+export function gen5ItemNames(rom) {
+  try {
+    const files = listNdsFiles(rom);
+    const narc = ndsFile(rom, 'a/0/0/2', files);
+    if (!narc) return null;
+    const want = ['MASTERBALL', 'ULTRABALL', 'GREATBALL', 'POKEBALL'];
+    for (const buf of parseNarc(narc)) {
+      const names = gen5Messages(buf);
+      if (names.length <= 639 || !want.every((w, i) => nameKey(names[i + 1]) === w)) continue;
+      while (names.length && !names[names.length - 1]) names.pop();
+      return names.length > 639 ? names : null;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -196,6 +316,78 @@ export function speciesCeiling(species) {
   let max = 0;
   for (const id of species.map) if (id > max) max = id;
   return max || null;
+}
+
+// The official base stats of the two Megas of Charizard and Mewtwo (HP, Atk, Def, Speed, Sp. Atk, Sp. Def – the order of
+// the GBA games' base stats): which one a form of theirs is
+const XY_STATS = {
+  6: [[78, 130, 111, 100, 130, 85], [78, 104, 78, 100, 159, 115]],
+  150: [[106, 190, 100, 130, 154, 100], [106, 150, 70, 140, 194, 120]],
+};
+
+/**
+ * The Megas and Primal forms of an expanded GBA engine (romSpecies() result with `map`): they are species of their own
+ * there, numbered after the National Dex (pokeemerald-expansion) or after the retail ones (Complete FireRed Upgrade) and
+ * named like their species ("Charizard" – romSpecies maps them to it). Which entry is which form comes from the ROM's
+ * base stats (`base` = { offset, stride }: shared/live/romtypes.mjs gbaBaseStats, romTypes().source): a further entry of
+ * a species that Mega Evolves whose stats add up to clearly more than the species' own (a Mega's are 100 more – a hack
+ * that rebalanced it moves a few: Radical Red's Mega Houndoom +120, Mega Sceptile +90) is its Mega; Charizard's and
+ * Mewtwo's two are told apart by the official stats. The first entry of a name is the species itself, an entry of the
+ * same stats or a smaller gain another form (Gigantamax, a regional form, a hack's own). → { [index]: form } (the form
+ * numbers of shared/forms.mjs) merged with `species.forms` (named forms), or null when there are none. Never throws.
+ *
+ * The Alolan forms are named like their species too (Run & Bun, Unbound: "Sandshrew") and have the species' base stats
+ * give or take a few – their types tell them (3.2.2, as the mobile app's TestFlight build 16): with `base.keys`
+ * (romTypes().keys: the game's type ids → type keys) a further entry of a species with an Alolan form whose types are
+ * that form's (Ice/Steel for Sandshrew) is form 1. A Galarian form (Meowth: Steel) has other types and stays its species.
+ */
+export function gen3Forms(rom, species, base) {
+  try {
+    if (!rom || species?.engine !== 'expanded' || !Array.isArray(species.map) || !Number.isInteger(base?.offset) || !(base.stride >= 8)) return species?.forms || null;
+    const stats = (i) => {
+      const o = base.offset + i * base.stride;
+      return o >= 0 && o + 6 <= rom.length ? Array.from(rom.subarray(o, o + 6)) : null;
+    };
+    const sum = (a) => a.reduce((x, y) => x + y, 0);
+    // (the base stats struct keeps the two types at +6 and +7 – romtypes.mjs gbaBaseStats)
+    const typesAt = (i) => {
+      const o = base.offset + i * base.stride + 6;
+      return Array.isArray(base.keys) && o >= 0 && o + 2 <= rom.length ? [...new Set([base.keys[rom[o]], base.keys[rom[o + 1]]])] : null;
+    };
+    const alolan = (i, id) => {
+      const want = formTypes(id, 1, 7);
+      const got = typesAt(i);
+      return !!want && !!got && !got.some((k) => !k) && got.length === want.length && want.every((k) => got.includes(k));
+    };
+    const first = new Map();
+    const out = { ...(species.forms || {}) };
+    for (let i = 1; i < species.map.length; i++) {
+      const id = species.map[i];
+      if (!id) continue;
+      if (!first.has(id)) {
+        first.set(id, i);
+        continue;
+      }
+      if (out[i]) continue;
+      if (hasAlola(id) && alolan(i, id)) {
+        out[i] = 1;
+        continue;
+      }
+      if (!hasMega(id)) continue;
+      const s = stats(i);
+      const s0 = stats(first.get(id));
+      if (!s || !s0 || s.every((x) => !x)) continue;
+      const gain = sum(s) - sum(s0);
+      if (gain < 60 || gain > 200) continue;
+      if (megaXY(id)) {
+        const d = XY_STATS[id].map((x) => x.reduce((a, v, k) => a + Math.abs(v - s[k]), 0));
+        out[i] = d[1] < d[0] ? 2 : 1;
+      } else out[i] = 1;
+    }
+    return Object.keys(out).length ? out : null;
+  } catch {
+    return species?.forms || null;
+  }
 }
 
 // ---------------------------------------------------------------- items and moves of an expanded engine
@@ -255,10 +447,43 @@ export function gen3ItemNames(rom, charset) {
       if (!best || names.length > best.names.length) best = { offset: o, names };
       o += 44 * names.length - 4;
     }
-    return best;
+    return best || itemNameArray(rom, table, Q);
   } catch {
     return null;
   }
+}
+
+/**
+ * Item names kept apart from the item data, in an array of their own (Pokémon Quetzal): 20 bytes per name, zero after
+ * the terminator, "????????" for item 0, then "Poké Ball", "Great Ball", "Ultra Ball", "Master Ball" … – the item
+ * number is the index (measured: the Poké Balls in its bag are item 1). Quetzal keeps one array per language, English
+ * first (then Spanish, Portuguese …, some longer): the first one found is the game's. → { offset, names } or null.
+ */
+const ITEM_NAME = 20;
+function itemNameArray(rom, table, Q) {
+  for (let o = 0; o + ITEM_NAME * 300 <= rom.length; o += 4) {
+    if (rom[o] !== Q || rom[o + 8] !== 0xff) continue;
+    let k = 1;
+    while (k < 8 && rom[o + k] === Q) k++;
+    if (k < 8 || !rom.subarray(o + 9, o + ITEM_NAME).every((b) => b === 0)) continue;
+    const names = [''];
+    let bad = 0;
+    for (let i = 1; i < 4096 && o + (i + 1) * ITEM_NAME <= rom.length; i++) {
+      const e = o + i * ITEM_NAME;
+      const slot = rom.subarray(e, e + ITEM_NAME);
+      // (the next language's array starts with its own "????????")
+      if (slot[0] === Q && slot[7] === Q && slot[8] === 0xff) break;
+      const end = slot.indexOf(0xff);
+      // an unused item number is all zeros (Quetzal's TM51 … between TM50 and the items after them)
+      const s = slot.every((b) => b === 0) ? '' : end >= 0 && slot.subarray(end + 1).every((b) => b === 0) ? terminated(rom, e, ITEM_NAME, table) : null;
+      bad = s === null ? bad + 1 : 0;
+      if (bad > 8) break;
+      names.push(s);
+    }
+    while (names.length > 1 && !names[names.length - 1]) names.pop();
+    if (names.length >= 300) return { offset: o, names };
+  }
+  return null;
 }
 
 /**

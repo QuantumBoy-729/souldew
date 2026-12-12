@@ -5,18 +5,20 @@ import { html, useState, useEffect, useRef } from '/vendor/htm-preact.mjs';
 import { useApp, Sprite, Types, HpBar, Modal, useFocusTrap } from '../lib/ui.mjs';
 import { Icon } from '../lib/icons.mjs';
 import { t, currentLang } from '../lib/i18n.mjs';
-import { speciesName, typeLabel, moveName, romTypesNow, pokeapi } from '../lib/data.mjs';
+import { speciesName, speciesFormName, typeLabel, moveName, romTypesNow, pokeapi } from '../lib/data.mjs';
 import {
-  party as partyAreas, live, pairState, encounter, levelCap, rules as getRules, dupeOf, players as getPlayers,
-  areaName, causeText, slotsOf, othersOf, openAreas, isNuzlocke, pairTypeClash, typeHelpOn, lives as getLives, livesFor,
+  party as partyAreas, live, pairState, encounter, levelCap, capEstimateText, rules as getRules, dupeOf, players as getPlayers,
+  areaName, causeText, slotsOf, othersOf, openAreas, isNuzlocke, isTogether, pairTypeClash, typeHelpOn, progression, lives as getLives, livesFor, modeStateOf,
 } from '../lib/run.mjs';
 import { statusOf, statusLabel, shownLevel } from './party.mjs';
+import { ModeMarks, modeMarkLabel, marksOfState, runStripModes } from './modes.mjs';
 import { effectiveness, defenseChart, moveInfo, matchup } from '/shared/typechart.mjs';
 import { catchRow, chanceText, holdFoeStatus } from '/shared/catchrate.mjs';
 import { isLegendary } from '/shared/legendaries.mjs';
 import { RestartModal } from './restart.mjs';
 import { ShareButton } from './liveshare.mjs';
 import { deathEvent } from '../lib/liveshare.mjs';
+import { hardCapOn } from '/shared/rules.mjs';
 
 // legendary or mythical, Gen 1–9 (PokeAPI's split)
 export { isLegendary };
@@ -56,9 +58,9 @@ export function blockedTypes(doc, rd, me, manifest) {
 
 /** Level cap + "type taken" chips – the rules you need while playing. */
 export function RunStrip({ mine, onRules }) {
-  const { doc, manifest, me, runData } = useApp();
+  const { doc, manifest, me, runData, readOnly } = useApp(); // (readOnly: the overview window's mirror – web/overview.mjs)
   const [restart, setRestart] = useState(false);
-  if (!doc || !manifest) return null;
+  if (!doc || !manifest || isTogether(manifest)) return null; // (Play together: no cap, no rules to watch)
   const st = doc.get('run:status', null);
   if (st) {
     // ended: no cap or rules to watch anymore – what happened and the way on
@@ -66,17 +68,24 @@ export function RunStrip({ mine, onRules }) {
     return html`<section class=${`run-strip ended ${st.state}`}>
       <div class="rs-row"><${Icon} name=${st.state === 'won' ? 'heart' : 'grave'} size=${18} /><b class="grow">${label}</b></div>
       <p class="tiny muted rs-ended">${t('over.stoppedShort', 'Tracking is stopped.')}</p>
-      ${st.state !== 'won' && html`<button class="btn small primary" onClick=${() => setRestart(true)}><${Icon} name="reset" size=${14} />${t('over.again', 'New attempt …')}</button>`}
+      ${st.state !== 'won' && !readOnly && html`<button class="btn small primary" onClick=${() => setRestart(true)}><${Icon} name="reset" size=${14} />${t('over.again', 'New attempt …')}</button>`}
       ${restart && html`<${RestartModal} r=${manifest} rules=${doc.get('rules')} onClose=${() => setRestart(false)} />`}
     </section>`;
   }
   const r = getRules(doc, manifest);
   const names = getPlayers(doc, manifest);
   const solo = isNuzlocke(manifest);
-  const { cap, boss, vanilla } = r.levelCaps ? levelCap(doc, manifest, me) : {};
+  const { cap, boss, vanilla, source, pct } = r.levelCaps ? levelCap(doc, manifest, me) : {};
+  // worked out from the unmodified game with the randomizer's level change (shared/caps.mjs) – said in so many words, not
+  // only on hover (#25: a HeartGold rando's "13" was the unmodified game's, Falkner's team was at 19)
+  const estimated = source === 'scaled' ? capEstimateText(pct) : null;
   const top = Math.max(0, ...(mine || []).filter((m) => !m.isEgg).map((m) => m.level || 0));
   const state = !cap || !top ? 'ok' : top > cap ? 'over' : top >= cap - 2 ? 'near' : 'ok';
   const blocked = blockedTypes(doc, runData, me, manifest);
+  // the challenge modes (views/modes.mjs): the roulette's pick, the bomb's carrier, the drawn type, boss sudden death
+  const modeChips = runStripModes(doc, manifest, me);
+  // the hard level cap is on, but this game can't hold it: why, in one quiet line
+  const hardOff = hardCapOn(r) ? hardCapWhy(doc.get(`hardcap:${me}`, null)?.why) : null;
   const open = solo ? openAreas(doc, manifest, me).length : null;
   // the lives rule: what is left of the pool this player spends from (shared, or their own)
   const rule = getLives(doc, manifest);
@@ -85,23 +94,27 @@ export function RunStrip({ mine, onRules }) {
     : t('session.livesShared', 'shared life left|shared lives left', { count: lv?.left });
   return html`<section class="run-strip">
     <div class="rs-row">
-      ${cap ? html`<div class=${`cap ${state}`} title=${vanilla ? t('cap.vanillaHint', 'Ace level of the next boss in the unmodified game') : ''}>
-        <span class="cap-k">${t('cap.title', 'Level cap')}</span><b class="num">${cap}</b>
+      ${cap ? html`<div class=${`cap ${state}`} title=${estimated || (vanilla ? t('cap.vanillaHint', 'Ace level of the next boss in the unmodified game') : '')}>
+        <span class="cap-k">${t('cap.title', 'Level cap')}</span>${estimated && html`<span class="cap-est" aria-label=${t('cap.estimatedShort', 'estimated')}>≈</span>`}<b class="num">${cap}</b>
         ${boss?.name && html`<span class="cap-boss">${boss.name}</span>`}
         ${top > 0 && html`<span class="cap-top">${t('cap.yourTop', 'yours: Lv {lv}', { lv: top })}</span>`}
       </div>` : !r.levelCaps ? html`<div class="cap"><span class="cap-k">${t('cap.off', 'No level caps')}</span></div>`
         : html`<span class="grow"></span>`}
-      <button class="btn small ghost rs-rules" onClick=${onRules} title=${t('session.rulesHint', 'Change the run rules without leaving the game')}><${Icon} name="scroll" size=${14} />${t('session.rules', 'Rules')}</button>
+      ${onRules && html`<button class="btn small ghost rs-rules" onClick=${onRules} title=${t('session.rulesHint', 'Change the run rules without leaving the game')}><${Icon} name="scroll" size=${14} />${t('session.rules', 'Rules')}</button>`}
     </div>
-    ${state === 'near' && html`<p class="rs-warn near">${top === cap ? t('cap.at', 'At the cap – don’t level further before {boss}.', { boss: boss?.name || '' }) : t('cap.near', 'Close to the cap: {n} level left.|Close to the cap: {n} levels left.', { n: cap - top, count: cap - top })}</p>`}
+    ${estimated && html`<p class="tiny muted rs-est">${estimated}</p>`}
+    ${hardOff && html`<p class="tiny muted rs-hard">${hardOff}</p>`}
+    ${state === 'near' && top === cap && heldCap(doc, me) === cap ? html`<p class="rs-warn held">${t('cap.atHeld', 'At the cap – EXP is held until {boss}.', { boss: boss?.name || t('cap.nextBoss', 'the next boss') })}</p>`
+      : state === 'near' && html`<p class="rs-warn near">${top === cap ? t('cap.at', 'At the cap – don’t level further before {boss}.', { boss: boss?.name || '' }) : t('cap.near', 'Close to the cap: {n} level left.|Close to the cap: {n} levels left.', { n: cap - top, count: cap - top })}</p>`}
     ${state === 'over' && html`<p class="rs-warn over">${t('cap.over', 'Over the cap! Level {lv} > {cap} – box or swap before the next boss.', { lv: top, cap })}</p>`}
-    ${(solo || lv) && html`<div class="rs-chips">
+    ${(solo || lv || modeChips.length > 0) && html`<div class="rs-chips">
       ${solo && html`<span class="rs-chip open" title=${t('session.openHint', 'Areas without an encounter yet')}><b class="num">${open}</b> ${t('session.openAreas', 'open area|open areas', { count: open })}</span>`}
       ${lv && html`<span class=${`rs-chip lives ${lv.low ? 'low' : ''}`} title=${t('session.livesHint', '{left} of {total} lives left – every death costs one.', { left: lv.left, total: rule.total })}>
         <${Icon} name="heart" size=${10} /><b class="num">${lv.left}</b> ${livesLabel}</span>`}
       ${r.noBattleItems && html`<span class="rs-chip honour" title=${t('nz.honourHint', 'The app can’t check this – it only reminds you. Keep it yourself.')}>${t('session.noItems', 'No bag items in battle')}</span>`}
       ${r.setMode && html`<span class="rs-chip honour" title=${t('nz.honourHint', 'The app can’t check this – it only reminds you. Keep it yourself.')}>${t('session.setMode', 'Set mode')}</span>`}
       ${r.centerLimit > 0 && html`<${CenterCounter} limit=${r.centerLimit} />`}
+      ${modeChips}
     </div>`}
     ${blocked.length > 0 && html`<div class="rs-types">
       <span class="rs-k">${r.typeClause === 'global' ? slotsOf(manifest).length > 2 ? t('rules.takenAll', 'Type taken (all teams)') : t('rules.takenBoth', 'Type taken (both teams)') : solo ? t('rules.takenSolo', 'Type taken') : t('rules.takenMine', 'Type taken (your team)')}</span>
@@ -110,40 +123,56 @@ export function RunStrip({ mine, onRules }) {
   </section>`;
 }
 
+/** Why this player's game doesn't hold the hard level cap (play.mjs `hardcap:<slot>` why), or null. */
+export function hardCapWhy(why) {
+  if (!why || why === 'reading' || why === 'stale' || why === 'stopped') return null;
+  const which = {
+    browser: t('cap.hardWhyBrowser', 'it runs in the browser player – the fast player holds it.'),
+    souldewEngine: t('cap.hardWhyEngine', 'it runs in the souldew engine (beta) – the fast player holds it.'),
+    link: t('cap.hardWhyLink', 'not while linked.'),
+    noCaps: t('cap.hardWhyNoCaps', 'no level cap is known for this game.'),
+    noBadges: t('cap.hardWhyNoBadges', 'souldew can’t read the badges of this version.'),
+    version: t('cap.hardWhyVersion', 'souldew hasn’t proven yet that it holds in this version of the game.'),
+    system: t('cap.hardWhySystem', 'only the English Ruby, Sapphire and Emerald can hold it so far.'),
+  }[why] || t('cap.hardWhyRom', 'it’s a ROM hack or a copy souldew doesn’t know – a hack can give levels in ways souldew can’t hold back.');
+  return `${t('cap.hardOff', 'Hard cap not held in this game:')} ${which}`;
+}
+
 /**
  * Pokémon Center visits since the last badge, counted by hand (the app can't tell a Center heal from a bed or a
  * Full Restore). Doc key `center:<slot>` = { [badge count]: visits } – a new badge starts a fresh count.
  */
 function CenterCounter({ limit }) {
-  const { doc, me } = useApp();
+  const { doc, me, readOnly } = useApp();
   const badges = live(doc, me)?.badges ?? 0;
   const all = doc.get(`center:${me}`, null) || {};
   const used = all[badges] || 0;
   const bump = (d) => doc.set(`center:${me}`, { ...all, [badges]: Math.max(0, used + d) });
   return html`<span class=${`rs-chip honour center ${used >= limit ? 'full' : ''}`} title=${t('session.centerHint', 'Pokémon Center visits since the last badge – count them yourself.')}>
     ${t('session.center', 'Center')} <b class="num">${used}/${limit}</b>
-    <button class="rs-step" onClick=${() => bump(-1)} disabled=${used === 0} aria-label=${t('session.centerLess', 'One visit less')}>−</button>
-    <button class="rs-step" onClick=${() => bump(1)} aria-label=${t('session.centerMore', 'Count a visit')}>+</button>
+    ${!readOnly && html`<button class="rs-step" onClick=${() => bump(-1)} disabled=${used === 0} aria-label=${t('session.centerLess', 'One visit less')}>−</button>
+    <button class="rs-step" onClick=${() => bump(1)} aria-label=${t('session.centerMore', 'Count a visit')}>+</button>`}
   </span>`;
 }
 
 // (a missed encounter may know the Pokémon that got away – it is no team member: shown as "missed")
 const caughtSpecies = (enc) => (enc?.outcome === 'caught' ? enc.species : null);
 
-function PairMon({ mon, enc, dead, gen, side }) {
+function PairMon({ mon, enc, dead, gen, side, held, marks = [] }) {
   const species = mon?.species || caughtSpecies(enc);
   if (!species) return html`<div class=${`pm empty ${side}`}><span>${enc?.outcome === 'missed' ? t('routes.failed', 'missed') : t('pairs.open', 'open')}</span></div>`;
   const boxed = !mon;
   const lv = shownLevel(mon?.level) || shownLevel(enc?.level);
   const st = !dead && mon ? statusOf(mon) : '';
-  return html`<div class=${`pm ${side} ${dead ? 'dead' : ''} ${boxed ? 'boxed' : ''} ${st === 'fnt' ? 'fainted' : st ? 'has-st' : ''}`}>
-    <${Sprite} id=${species} shiny=${mon?.shiny || enc?.shiny} size=${32} gen=${gen} />
+  return html`<div class=${`pm ${side} ${dead ? 'dead' : ''} ${boxed ? 'boxed' : ''} ${st === 'fnt' ? 'fainted' : st ? 'has-st' : ''} ${marks.includes('roulette') ? 'mm-chosen' : ''}`}>
+    <span class="mm-marks"><${Sprite} id=${species} shiny=${mon?.shiny || enc?.shiny} size=${32} gen=${gen} />${!dead && html`<${ModeMarks} kinds=${marks} size=${12} />`}</span>
     <div class="pm-body">
       <span class="pm-name" title=${mon?.nick || enc?.nickname || speciesName(species)}>${mon?.nick || enc?.nickname || speciesName(species)}</span>
       <div class="pm-row">
         ${lv && html`<span class="pm-lv num">${t('common.lv', 'Lv')} ${lv}</span>`}
         ${mon?.maxHp && !dead ? html`<${HpBar} hp=${mon.hp} max=${mon.maxHp} />` : html`<span class="pm-sub">${dead ? t('routes.dead', 'dead') : t('pairs.boxed', 'in the box')}</span>`}
       </div>
+      ${held && mon && !dead && lv >= held && html`<span class="pm-sub held-cap" title=${`${heldText()} – ${heldHint()}`}>${t('cap.heldShort', 'EXP held')}</span>`}
     </div>
     ${st && st !== 'fnt' && html`<span class=${`pp-st pm-st ${st}`} title=${statusLabel(st)}>${statusLabel(st)}</span>`}
   </div>`;
@@ -160,6 +189,17 @@ function teamOf(doc, slot, me, mine) {
 }
 
 /**
+ * The hard level cap a player's game holds right now (web/views/play.mjs writes `hardcap:<slot>`): the level, or null –
+ * the rule off, the game can't hold one, or its cap isn't read yet. A Pokémon at or above it gains no EXP.
+ */
+export function heldCap(doc, slot) {
+  const h = doc?.get(`hardcap:${slot}`, null);
+  return h && !h.why && Number.isInteger(h.cap) && h.cap > 1 ? h.cap : null;
+}
+const heldText = () => t('cap.held', 'At cap – EXP held');
+const heldHint = () => t('cap.heldHint', 'The hard cap: this Pokémon gains no EXP until the next badge raises the cap.');
+
+/**
  * Linked groups side by side: one column per player, one row per area that is in anybody's team. Two players keep
  * the pair look (mon | link | mon); three or four get a compact row per area (area + link state over N small cells).
  * A solo Nuzlocke has nobody to link with – it shows the team list instead.
@@ -168,7 +208,7 @@ function teamOf(doc, slot, me, mine) {
 export function LinkedPairs({ mine, gen, compact }) {
   const { doc, manifest, me } = useApp();
   if (!doc || !manifest) return null;
-  if (isNuzlocke(manifest)) return html`<${TeamList} mine=${mine} gen=${gen} compact=${compact} />`;
+  if (isNuzlocke(manifest) || isTogether(manifest)) return html`<${TeamList} mine=${mine} gen=${gen} compact=${compact} />`;
   const names = getPlayers(doc, manifest);
   const slots = slotsOf(manifest);
   const team = {};
@@ -184,6 +224,8 @@ export function LinkedPairs({ mine, gen, compact }) {
   const tracked = new Set((live(doc, me)?.party || []).map((m) => m.key));
   const loose = (mine || []).filter((m) => !m.isEgg && m.species && !tracked.has(m.key));
   const pair = slots.length === 2;
+  const held = Object.fromEntries(slots.map((s) => [s, heldCap(doc, s)]));
+  const marksAt = marksOfState(modeStateOf(doc, manifest));
   return html`<section class=${`pairs ${compact ? 'compact' : ''} ${pair ? '' : `group n${slots.length}`}`} aria-label=${pair ? t('pairs.title', 'Linked Pokémon') : t('pairs.titleGroup', 'Linked groups')}>
     ${pair
       ? html`<div class="pairs-head"><b class="px who-p1">${names.p1.name}</b><span class="pairs-mid">${t('pairs.link', 'Link')}</span><b class="px who-p2">${names.p2.name}</b></div>`
@@ -195,15 +237,15 @@ export function LinkedPairs({ mine, gen, compact }) {
       const icon = html`<${Icon} name=${dead ? 'grave' : 'link'} size=${14} />`;
       const linkLabel = dead ? t('routes.dead', 'dead') : t('pairs.link', 'Link');
       if (pair) {
-        return html`<div class=${`pair-row ${st.state}`} key=${area} title=${areaName(doc, manifest, area)}>
-          <${PairMon} mon=${team.p1.get(area)} enc=${st.encs.p1} dead=${dead} gen=${gen} side="l" />
+        return html`<div class=${`pair-row ${st.state}`} key=${area} data-area=${area} title=${areaName(doc, manifest, area)}>
+          <${PairMon} mon=${team.p1.get(area)} enc=${st.encs.p1} dead=${dead} gen=${gen} side="l" held=${held.p1} marks=${marksAt(area)} />
           <span class=${`pair-link ${st.state}`} role="img" aria-label=${linkLabel}>${icon}</span>
-          <${PairMon} mon=${team.p2.get(area)} enc=${st.encs.p2} dead=${dead} gen=${gen} side="r" />
+          <${PairMon} mon=${team.p2.get(area)} enc=${st.encs.p2} dead=${dead} gen=${gen} side="r" held=${held.p2} marks=${marksAt(area)} />
         </div>`;
       }
-      return html`<div class=${`grp-row ${st.state}`} key=${area}>
+      return html`<div class=${`grp-row ${st.state}`} key=${area} data-area=${area}>
         <div class="grp-area"><span class=${`pair-link ${st.state}`} role="img" aria-label=${linkLabel}>${icon}</span><span class="grp-name" title=${areaName(doc, manifest, area)}>${areaName(doc, manifest, area)}</span></div>
-        <div class="grp-cells">${slots.map((s) => html`<${GroupMon} key=${s} slot=${s} name=${names[s].name} mon=${team[s].get(area)} enc=${st.encs[s]} dead=${dead} gen=${gen} />`)}</div>
+        <div class="grp-cells">${slots.map((s) => html`<${GroupMon} key=${s} slot=${s} name=${names[s].name} mon=${team[s].get(area)} enc=${st.encs[s]} dead=${dead} gen=${gen} held=${held[s]} marks=${marksAt(area)} />`)}</div>
       </div>`;
     })}
     ${loose.length > 0 && html`<p class="tiny faint pairs-loose">${t('pairs.loose', 'Not linked yet: {names}', { names: loose.map((m) => m.nickname || speciesName(m.species)).join(', ') })}</p>`}
@@ -211,18 +253,161 @@ export function LinkedPairs({ mine, gen, compact }) {
 }
 
 /** One player's mon in a 3–4 player group row: sprite, level and HP – the name is in the tooltip (the column is narrow). */
-function GroupMon({ slot, name, mon, enc, dead, gen }) {
+function GroupMon({ slot, name, mon, enc, dead, gen, held, marks = [] }) {
   const species = mon?.species || caughtSpecies(enc);
   const nick = species ? mon?.nick || enc?.nickname || speciesName(species) : '';
   const label = `${name}: ${species ? nick : enc?.outcome === 'missed' ? t('routes.failed', 'missed') : t('pairs.open', 'open')}`;
   if (!species) return html`<div class="gm empty" style=${`--acc:var(--${slot})`} title=${label}><span>${enc?.outcome === 'missed' ? '✕' : '·'}</span></div>`;
   const st = !dead && mon ? statusOf(mon) : '';
-  const full = st ? `${label} · ${statusLabel(st)}` : label;
-  return html`<div class=${`gm ${dead ? 'dead' : ''} ${!mon ? 'boxed' : ''} ${st === 'fnt' ? 'fainted' : ''}`} style=${`--acc:var(--${slot})`} title=${full} role="img" aria-label=${full}>
-    <${Sprite} id=${species} shiny=${mon?.shiny || enc?.shiny} size=${32} gen=${gen} />
+  const atHeld = !!held && !!mon && !dead && shownLevel(mon.level) >= held;
+  const full = [label, st && statusLabel(st), atHeld && heldText(), ...(dead ? [] : marks.map(modeMarkLabel))].filter(Boolean).join(' · ');
+  return html`<div class=${`gm ${dead ? 'dead' : ''} ${!mon ? 'boxed' : ''} ${st === 'fnt' ? 'fainted' : ''} ${atHeld ? 'held' : ''} ${!dead && marks.includes('roulette') ? 'mm-chosen' : ''}`} style=${`--acc:var(--${slot})`} title=${full} role="img" aria-label=${full}>
+    <span class="mm-marks"><${Sprite} id=${species} shiny=${mon?.shiny || enc?.shiny} size=${32} gen=${gen} />${!dead && html`<${ModeMarks} kinds=${marks} size=${12} />`}</span>
     <span class="gm-lv num">${shownLevel(mon?.level) || shownLevel(enc?.level) || ''}</span>
     ${st && st !== 'fnt' && html`<span class=${`pp-st gm-st ${st}`} aria-hidden="true">${statusLabel(st)}</span>`}
     ${mon?.maxHp && !dead ? html`<${HpBar} hp=${mon.hp} max=${mon.maxHp} />` : html`<span class="gm-sub">${dead ? t('routes.dead', 'dead') : t('pairs.boxedShort', 'box')}</span>`}
+  </div>`;
+}
+
+// ---- the linked groups along the bottom dock (views/playdock.mjs) ---------------------------------------------------
+// Every group of the run in the game's order – alive, waiting for someone, dead or failed – as a tracker table: the
+// players as rows (their names once, in a fixed column on the left), the groups as columns that scroll sideways, a link
+// line through each column. The group of the place you are at (else the latest encounter) is marked and scrolled into
+// view.
+
+/** One player's part of a group: { slot, species, nick, level, hp, maxHp, shiny, status } with status alive | fnt | boxed | dead | open | failed. */
+function memberOf(slot, mon, enc, dead) {
+  const species = mon?.species || enc?.species || null;
+  const base = { slot, species, nick: species ? mon?.nick || enc?.nickname || speciesName(species) : '', level: shownLevel(mon?.level) || shownLevel(enc?.level) || null, hp: mon?.hp, maxHp: mon?.maxHp, shiny: !!(mon?.shiny || enc?.shiny) };
+  if (!enc && !mon) return { ...base, status: 'open' };
+  if (enc?.outcome === 'missed') return { ...base, status: 'failed' };
+  if (dead) return { ...base, status: 'dead' };
+  if (!mon) return { ...base, status: 'boxed' };
+  if (statusOf(mon) === 'fnt') return { ...base, status: 'fnt' };
+  return { ...base, status: 'alive', cond: statusOf(mon) };
+}
+
+const memberText = (m) => ({
+  open: t('grp.open', 'still missing'), failed: t('grp.failed', 'failed'), dead: t('routes.dead', 'dead'),
+  boxed: t('pairs.boxed', 'in the box'), fnt: t('grp.down', 'no HP left'), alive: t('grp.alive', 'alive'),
+}[m.status]);
+const groupText = (st) => ({ linked: t('grp.linked', 'linked'), waiting: t('grp.waiting', 'waiting'), dead: t('routes.dead', 'dead'), failed: t('grp.failed', 'failed') }[st] || '');
+const groupIcon = (st) => ({ dead: 'grave', failed: 'close', waiting: 'clock' }[st] || 'link');
+
+/** The groups to show: [{ area, name, state, members }] in the game's order, plus the area to mark. */
+function groupsOf(doc, manifest, me, mine, here) {
+  const slots = slotsOf(manifest);
+  const team = {};
+  for (const s of slots) team[s] = new Map(teamOf(doc, s, me, mine).filter((m) => m.area).map((m) => [m.area, m]));
+  const known = new Set();
+  const order = [];
+  for (const x of progression(doc, manifest)) if (x.kind !== 'boss' && !known.has(x.key)) (known.add(x.key), order.push(x.key));
+  for (const s of slots) for (const a of team[s].keys()) if (!known.has(a)) (known.add(a), order.push(a));
+  let latest = null;
+  let latestAt = -1;
+  const groups = [];
+  for (const area of order) {
+    const st = pairState(doc, area, slots);
+    if (st.state === 'empty' && !slots.some((s) => team[s].has(area))) continue;
+    for (const e of Object.values(st.encs)) if (e?.at > latestAt) [latest, latestAt] = [area, e.at];
+    const dead = st.state === 'dead';
+    groups.push({ area, name: areaName(doc, manifest, area), state: st.state === 'empty' ? 'waiting' : st.state, members: slots.map((s) => memberOf(s, team[s].get(area), st.encs[s], dead)) });
+  }
+  const mark = here && groups.some((g) => g.area === here) ? { area: here, kind: 'here' } : latest ? { area: latest, kind: 'latest' } : null;
+  return { slots, groups, mark };
+}
+
+/** The strip's scrolling: arrows at the ends while there is more that way, the marked group brought into view. */
+function useStrip(markArea, count) {
+  const ref = useRef(null);
+  const [ends, setEnds] = useState({ l: false, r: false });
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return undefined;
+    const check = () => setEnds((e) => {
+      const n = { l: el.scrollLeft > 4, r: el.scrollLeft + el.clientWidth < el.scrollWidth - 4 };
+      return n.l === e.l && n.r === e.r ? e : n;
+    });
+    check();
+    el.addEventListener('scroll', check, { passive: true });
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(check) : null;
+    ro?.observe(el);
+    return () => {
+      el.removeEventListener('scroll', check);
+      ro?.disconnect();
+    };
+  }, [count]);
+  useEffect(() => {
+    const el = ref.current;
+    const card = markArea && el?.querySelector(`[data-area="${CSS.escape(markArea)}"]`);
+    if (!card) return;
+    const left = card.offsetLeft - (el.clientWidth - card.offsetWidth) / 2;
+    el.scrollTo({ left: Math.max(0, left), behavior: 'auto' });
+  }, [markArea, count]);
+  const page = (dir) => ref.current?.scrollBy({ left: dir * Math.max(160, ref.current.clientWidth * 0.8), behavior: 'smooth' });
+  // a mouse wheel scrolls the strip sideways (it has nothing to scroll up or down)
+  const onWheel = (e) => {
+    const el = ref.current;
+    if (!el || Math.abs(e.deltaX) > Math.abs(e.deltaY) || el.scrollWidth <= el.clientWidth) return;
+    el.scrollLeft += e.deltaY;
+    e.preventDefault();
+  };
+  return { ref, ends, page, onWheel };
+}
+
+function StripArrows({ ends, page }) {
+  return html`
+    ${ends.l && html`<button class="gstrip-arrow l" tabIndex="-1" aria-hidden="true" onClick=${() => page(-1)}><${Icon} name="chevDown" size=${14} /></button>`}
+    ${ends.r && html`<button class="gstrip-arrow r" tabIndex="-1" aria-hidden="true" onClick=${() => page(1)}><${Icon} name="chevDown" size=${14} /></button>`}`;
+}
+
+/** A player's colour badge with the first letter of the name (the full name in the tooltip). */
+const Who = ({ slot, name }) => html`<span class=${`gwho who-bg-${slot}`} title=${name} aria-hidden="true">${(name || slot).trim().slice(0, 1).toUpperCase()}</span>`;
+
+function MemberBody({ m, gen }) {
+  if (!m.species) return html`<span class="gmon-sub">${m.status === 'failed' ? `✕ ${memberText(m)}` : memberText(m)}</span>`;
+  return html`<${Sprite} id=${m.species} shiny=${m.shiny} size=${32} gen=${gen} />
+    <span class="gmon">
+      <span class="gmon-top"><b class="gmon-name">${m.nick}</b>${m.cond && html`<span class=${`pp-st ${m.cond}`} title=${statusLabel(m.cond)}>${statusLabel(m.cond)}</span>`}${m.level && html`<span class="gmon-lv num">${m.level}</span>`}</span>
+      ${m.status === 'alive' && m.maxHp ? html`<${HpBar} hp=${m.hp} max=${m.maxHp} />` : html`<span class="gmon-sub">${memberText(m)}</span>`}
+    </span>`;
+}
+
+/**
+ * The linked groups for the bottom dock (2–4 players): every group in the game's order, readable at a glance – the
+ * area, each player's Pokémon in the player's colour, the link between them and how each one is doing.
+ */
+export function GroupTrack({ mine, gen, here }) {
+  const { doc, manifest, me } = useApp();
+  const data = doc && manifest ? groupsOf(doc, manifest, me, mine, here) : { slots: [], groups: [], mark: null };
+  const strip = useStrip(data.mark?.area, data.groups.length);
+  if (!doc || !manifest) return null;
+  const names = getPlayers(doc, manifest);
+  const { slots, groups, mark } = data;
+  const nameOf = (s) => names[s]?.name || s.toUpperCase();
+  const held = Object.fromEntries(slots.map((s) => [s, heldCap(doc, s)]));
+  const atHeld = (m) => m.status === 'alive' && !!held[m.slot] && m.level >= held[m.slot];
+  const label = (g, m) => `${nameOf(m.slot)}: ${m.species ? `${m.nick}${m.level ? ` ${t('common.lv', 'Lv')} ${m.level}` : ''}, ` : ''}${memberText(m)}${atHeld(m) ? ` · ${heldText()}` : ''}`;
+  const tag = (g) => mark?.area === g.area && html`<span class=${`gtag ${mark.kind}`}>${mark.kind === 'here' ? t('grp.here', 'here') : t('grp.latest', 'latest')}</span>`;
+  if (!groups.length) return html`<p class="small muted gtrack-empty">${t('pairs.emptyGroup', 'Linked groups show up here as soon as you catch something.')}</p>`;
+  const counts = groups.reduce((c, g) => ({ ...c, [g.state]: (c[g.state] || 0) + 1 }), {});
+  const summary = html`<span class="gtrack-sum tiny">${t('grp.count', '{n} group|{n} groups', { n: groups.length, count: groups.length })}${counts.dead ? html` · <span class="dead-t">${t('grp.deadCount', '{n} dead', { n: counts.dead })}</span>` : ''}</span>`;
+  return html`<div class=${`gtable n${slots.length}`} style=${`--n:${slots.length}`}>
+    <div class="gt-names" aria-hidden="true">
+      <span class="gt-corner">${summary}</span>
+      ${slots.map((s) => html`<span class=${`gt-name who-${s}`} title=${nameOf(s)}><${Who} slot=${s} name=${nameOf(s)} /><b class="px">${nameOf(s)}</b></span>`)}
+    </div>
+    <div class=${`gstrip-wrap ${strip.ends.l ? 'fade-l' : ''} ${strip.ends.r ? 'fade-r' : ''}`}>
+      <div class="gstrip gt-cols" ref=${strip.ref} onWheel=${strip.onWheel} tabIndex="0" role="list" aria-label=${t('pairs.titleGroup', 'Linked groups')}>
+        ${groups.map((g) => html`<div class=${`gt-col ${g.state} ${mark?.area === g.area ? 'marked' : ''}`} key=${g.area} data-area=${g.area} role="listitem"
+          aria-label=${`${g.name}: ${groupText(g.state)}`}>
+          <div class="gt-head" title=${g.name}><${Icon} name=${groupIcon(g.state)} size=${12} /><span class="gt-area">${g.name}</span>${tag(g)}</div>
+          ${g.members.map((m) => html`<div class=${`gt-cell ${m.status} ${atHeld(m) ? 'held' : ''}`} key=${m.slot} style=${`--acc:var(--${m.slot})`} role="img" aria-label=${label(g, m)} title=${label(g, m)}>
+            <span class="gt-bead" aria-hidden="true"></span><${MemberBody} m=${m} gen=${gen} /></div>`)}
+        </div>`)}
+      </div>
+      <${StripArrows} ends=${strip.ends} page=${strip.page} />
+    </div>
   </div>`;
 }
 
@@ -232,10 +417,12 @@ function TeamList({ mine, gen, compact }) {
   const slot = me || 'p1';
   const r = getRules(doc, manifest);
   const { cap } = r.levelCaps ? levelCap(doc, manifest, slot) : {};
+  const held = heldCap(doc, slot);
   const tracked = teamOf(doc, slot, me, mine);
   // straight from RAM while playing (the doc lags a poll behind); the doc's copy carries the areas
   const areaByKey = new Map(tracked.map((m) => [m.key, m.area]));
   const team = (mine?.length ? mine.filter((m) => !m.isEgg && m.species).map((m) => ({ ...m, level: shownLevel(m.level), nick: m.nickname, area: areaByKey.get(m.key) || null })) : tracked.filter((m) => !m.egg));
+  const marksAt = isTogether(manifest) ? () => [] : marksOfState(modeStateOf(doc, manifest));
   return html`<section class=${`team-list ${compact ? 'compact' : ''}`} aria-label=${t('play.yourTeam', 'Your team')}>
     <div class="tl-head"><b class="px who-p1">${t('play.yourTeam', 'Your team')}</b>${cap && html`<span class="tiny faint">${t('session.capShort', 'cap {n}', { n: cap })}</span>`}</div>
     ${team.length === 0 && html`<p class="small muted">${t('team.empty', 'Your team shows up here as soon as you have Pokémon.')}</p>`}
@@ -245,34 +432,34 @@ function TeamList({ mine, gen, compact }) {
       const over = cap && m.level > cap;
       const name = m.nick || speciesName(m.species);
       return html`<div class=${`tl-row ${dead ? 'dead' : ''} ${st === 'fnt' ? 'fainted' : ''}`} key=${m.key || m.species} title=${m.area ? areaName(doc, manifest, m.area) : t('board.unlinked', 'unassigned')}>
-        <${Sprite} id=${m.species} shiny=${m.shiny} size=${32} gen=${gen} />
+        <span class="mm-marks"><${Sprite} id=${m.species} shiny=${m.shiny} size=${32} gen=${gen} />${!dead && html`<${ModeMarks} kinds=${marksAt(m.area)} size=${12} />`}</span>
         <div class="tl-body">
           <div class="tl-top"><span class="tl-name">${name}</span>
             <span class=${`tl-lv num ${over ? 'over' : cap && m.level >= cap ? 'at' : ''}`}>${m.level ? `${t('common.lv', 'Lv')} ${m.level}` : ''}${cap ? html`<span class="tl-cap">/${cap}</span>` : ''}</span></div>
           <div class="tl-bar">${dead ? html`<span class="tl-sub">${t('routes.dead', 'dead')}</span>` : m.maxHp ? html`<${HpBar} hp=${m.hp} max=${m.maxHp} />` : ''}
             ${st && st !== 'fnt' && html`<span class=${`pp-st ${st}`}>${statusLabel(st)}</span>`}
             ${!m.area && !dead && html`<span class="tl-sub" title=${t('team.untrackedHint', 'Not filed to an area yet – see the inbox on the board.')}>?</span>`}</div>
+          ${held && !dead && m.level >= held && html`<span class="tl-sub held-cap" title=${heldHint()}>${heldText()}</span>`}
         </div>
       </div>`;
     })}
   </section>`;
 }
 
-// The battle helper's place, per player on this computer: next to the game on the left (default) or on the right,
-// and folded in to its head line. (A run whose host switched the matchup help off keeps it off either way.) `hits`:
-// the opponent's moves ("What hits …") shown – folded in by default, they'd tell what the opponent knows before it
-// uses it.
+// The battle helper, per player on this computer: in full or folded in to its head line (it lives in the play view's
+// dock). (A run whose host switched the matchup help off keeps it off either way.) `hits`: the opponent's moves ("What
+// hits …") shown – folded in by default, they'd tell what the opponent knows before it uses it.
 const PANEL_KEY = 'sl-battle-panel';
-const PANEL_DEFAULT = { side: 'left', collapsed: false, hits: false };
+const PANEL_DEFAULT = { collapsed: false, hits: false };
 function readPanelPrefs() {
   try {
     const v = JSON.parse(localStorage.getItem(PANEL_KEY) || 'null');
-    return { side: v?.side === 'right' ? 'right' : 'left', collapsed: v?.collapsed === true, hits: v?.hits === true };
+    return { collapsed: v?.collapsed === true, hits: v?.hits === true };
   } catch {
     return PANEL_DEFAULT;
   }
 }
-/** [prefs, update] – { side: 'left'|'right', collapsed, hits } for the battle helper, remembered in this profile. */
+/** [prefs, update] – { collapsed, hits } for the battle helper, remembered in this profile. */
 export function useBattlePanelPrefs() {
   const [p, setP] = useState(readPanelPrefs);
   const update = (patch) => setP((prev) => {
@@ -292,13 +479,15 @@ const monName = (m) => (m ? m.nickname || speciesName(m.species) : '');
 
 /**
  * Battle helper: who is out there, how your moves land, what hits you, how the rest of your team would fare, and
- * whether you may catch it – and how likely one ball does. `side` / `collapsed` / `hitsOpen` / `onPrefs`: where the
- * player put it and what they unfolded (useBattlePanelPrefs). `game`: the running game's memory-table id (a formula
- * quirk of Ruby/Sapphire).
+ * whether you may catch it – and how likely one ball does. `collapsed` / `hitsOpen` / `onPrefs`: what the player
+ * folded in or unfolded (useBattlePanelPrefs). `game`: the running game's memory-table id (a formula quirk of
+ * Ruby/Sapphire).
  */
-export function BattlePanel({ battle, mine, gen, game = '', isRun, side = 'left', collapsed = false, hitsOpen = false, onPrefs, noMoves = false }) {
+export function BattlePanel({ battle, mine, gen, game = '', isRun, collapsed = false, hitsOpen = false, onPrefs, noMoves = false }) {
   const { doc, manifest, me, runData } = useApp();
   const moves = useMoves();
+  // the one the player tapped as out while the reader only guesses (#90): { key, at } – `at` the reader's guess then
+  const [mark, setMark] = useState(null);
   const foe = battle?.enemy;
   if (!foe) return null;
   const slot = me || 'p1';
@@ -325,14 +514,22 @@ export function BattlePanel({ battle, mine, gen, game = '', isRun, side = 'left'
   // can fight, as the game sends it out
   const outIdx = [...new Set(actives.map((a) => a?.index).filter((i) => Number.isInteger(i) && team[i]))];
   const lead = team.find((m) => !m.isEgg && !fainted(m)) || team[0];
-  const outs = outIdx.length ? outIdx.map((i) => team[i]) : lead ? [lead] : [];
+  // The reader only guesses who is out (a 3DS battle that doesn't say it – shared/live/gen67.mjs): a tap on a Pokémon of
+  // "Your team against …" marks it as out. It holds until the reader's guess moves (it saw that one take a hit or use a
+  // move) or the battle ends (the panel goes with it).
+  const unsure = !battle.actives?.length && !!battle.active?.guess;
+  const markKey = (m) => m.key || `${m.species}:${m.level}`;
+  const marked = unsure && mark && mark.at === battle.active.index ? team.find((m) => markKey(m) === mark.key && !fainted(m)) : null;
+  const onMark = unsure ? (m) => setMark({ key: markKey(m), at: battle.active.index }) : null;
+  const outs = marked ? [marked] : outIdx.length ? outIdx.map((i) => team[i]) : lead ? [lead] : [];
   // (noMoves: this game's moves can't be named with confidence – shared/live/features.mjs)
   const movesOf = (list, damaging) => (noMoves || (rt?.own && !rt.moves) ? [] : (list || []).map((id) => {
     const info = moveInfo(moves, id, moveGen);
     return { id, info: info && rt?.moves?.[id] ? { ...info, type: rt.moves[id] } : info };
   }).filter((m) => m.info && (!damaging || m.info.power > 0)));
   const foeData = foes.map((f) => ({ f, types: foeTypesOf(f), moves: movesOf(f.moves, true) }));
-  const r = isRun && doc ? getRules(doc, manifest) : null;
+  // (Play together: no catch rules – only the matchup help)
+  const r = isRun && doc && !isTogether(manifest) ? getRules(doc, manifest) : null;
   const solo = isRun && isNuzlocke(manifest);
   // the host can switch the matchup help off for the whole run: then only who's out there and the catch rules stay
   const help = !isRun || typeHelpOn(doc, manifest);
@@ -369,15 +566,12 @@ export function BattlePanel({ battle, mine, gen, game = '', isRun, side = 'left'
     if (solo && r.setMode) notes.push(t('battle.setMode', 'Set mode: no free switch after a knockout'));
   }
   const kind = battle.kind === 'wild' ? t('battle.wild', 'wild') : t('battle.trainer', 'trainer');
-  const other = side === 'right' ? 'left' : 'right';
-  const moveLabel = other === 'left' ? t('battle.moveLeft', 'Show the battle helper left of the game') : t('battle.moveRight', 'Show the battle helper right of the game');
   const foldLabel = collapsed ? t('battle.expand', 'Show the battle helper in full') : t('battle.collapse', 'Fold the battle helper in');
   const head = html`<div class="bt-head">
-    ${collapsed ? html`<span class="bt-head-foes">${foes.map((f) => html`<span class="bt-head-foe" key=${`${f.species}:${f.level}`}><${Sprite} id=${f.species} form=${f.form} shiny=${f.shiny} size=${30} gen=${gen} /><b>${speciesName(f.species)}</b><span class="num">${t('common.lv', 'Lv')} ${f.level}</span></span>`)}</span>`
+    ${collapsed ? html`<span class="bt-head-foes">${foes.map((f) => html`<span class="bt-head-foe" key=${`${f.species}:${f.level}`}><${Sprite} id=${f.species} form=${f.form} shiny=${f.shiny} size=${30} gen=${gen} /><b>${speciesFormName(f.species, f.form, gen)}</b><span class="num">${t('common.lv', 'Lv')} ${f.level}</span></span>`)}</span>`
       : html`<span class="bt-title px">${t('battle.title', 'Battle')}</span>`}
     <span class="bt-kind">${kind}</span>
     ${onPrefs && html`<span class="bt-ctls">
-      <button class="btn ghost icon bt-ctl" title=${moveLabel} aria-label=${moveLabel} onClick=${() => onPrefs({ side: other })}><${Icon} name=${other === 'left' ? 'panelLeft' : 'panelRight'} size=${14} /></button>
       <button class="btn ghost icon bt-ctl" title=${foldLabel} aria-label=${foldLabel} aria-expanded=${!collapsed} onClick=${() => onPrefs({ collapsed: !collapsed })}><${Icon} name=${collapsed ? 'chevDown' : 'chevUp'} size=${14} /></button>
     </span>`}
   </div>`;
@@ -398,7 +592,7 @@ export function BattlePanel({ battle, mine, gen, game = '', isRun, side = 'left'
     ${foeData.map(({ f, types }) => html`<div class="bt-foe" key=${`${f.species}:${f.level}`}>
       <${Sprite} id=${f.species} form=${f.form} shiny=${f.shiny} size=${many ? 40 : 48} gen=${gen} />
       <div class="bt-foe-body">
-        <div class="bt-name"><b>${speciesName(f.species)}</b><span class="num">${t('common.lv', 'Lv')} ${f.level}</span>
+        <div class="bt-name"><b>${speciesFormName(f.species, f.form, gen)}</b><span class="num">${t('common.lv', 'Lv')} ${f.level}</span>
           ${foeStatus(f) && html`<span class=${`pp-st ${foeStatus(f)}`}>${statusLabel(foeStatus(f))}</span>`}
           ${f.shiny && html`<span class="bt-tag shiny">✦ ${t('routes.bonusShiny', 'Shiny')}</span>`}${isLegendary(f.species) && html`<span class="bt-tag legend">${t('battle.legendary', 'Legendary')}</span>`}</div>
         <${Types} types=${types} />
@@ -412,7 +606,7 @@ export function BattlePanel({ battle, mine, gen, game = '', isRun, side = 'left'
     ${help && !matchups && html`<p class="tiny faint bt-nohelp">${t('battle.noChart', 'souldew couldn’t read this ROM hack’s type chart – it shows the types, but no matchups rather than wrong ones.')}</p>`}
     ${help && matchups && outs.map((m) => html`<${OutHelp} key=${m.key || m.species} mon=${m} foes=${foeData} typesOf=${typesOf} movesOf=${movesOf} gen=${gen}
       hits=${onPrefs ? { open: hitsOpen, toggle: () => onPrefs({ hits: !hitsOpen }) } : null} />`)}
-    ${help && matchups && html`<${TeamCheck} team=${team} out=${new Set(outs)} foe=${foeData.find(({ f }) => !(f.maxHp > 0 && f.hp === 0)) || foeData[0]} typesOf=${typesOf} movesOf=${movesOf} gen=${gen} hideFoeMoves=${!!onPrefs && !hitsOpen} />`}
+    ${help && matchups && html`<${TeamCheck} team=${team} out=${new Set(outs)} foe=${foeData.find(({ f }) => !(f.maxHp > 0 && f.hp === 0)) || foeData[0]} typesOf=${typesOf} movesOf=${movesOf} gen=${gen} hideFoeMoves=${!!onPrefs && !hitsOpen} onMark=${onMark} />`}
     ${help && matchups && foeData.map(({ f, types }) => types.length > 0 && html`<${TypeChart} key=${`c${f.species}`} title=${t('battle.chart', '{mon} against types', { mon: speciesName(f.species) })} chart=${defenseChart(types, gen, { fairy })} />`)}
     ${help && matchups && outs.map((m) => typesOf(m.species, m).length > 0 && html`<${TypeChart} key=${`m${m.key || m.species}`} title=${t('battle.myChart', 'Your {mon} against types', { mon: monName(m) })} chart=${defenseChart(typesOf(m.species, m), gen, { fairy })} mine />`)}
   </section>`;
@@ -499,13 +693,14 @@ function OutHelp({ mon, foes, typesOf, movesOf, gen, hits = null }) {
  * Switch-in check: every Pokémon of your team against the opponent – its best hit and the opponent's worst for it –
  * so you see at a glance who to send in. Shown from two Pokémon on.
  */
-function TeamCheck({ team, out, foe, typesOf, movesOf, gen, hideFoeMoves = false }) {
+function TeamCheck({ team, out, foe, typesOf, movesOf, gen, hideFoeMoves = false, onMark = null }) {
   const list = team.filter((m) => m && !m.isEgg && m.species);
   if (list.length < 2 || !foe?.types?.length) return null;
   const foeSide = { types: foe.types, moves: foe.moves.map(({ id, info }) => ({ id, ...info })) };
   const label = (by) => (by == null ? '' : typeof by === 'number' ? moveName(by) : t('battle.stab', '{type} attacks', { type: typeLabel(by) }));
   return html`<div class="bt-block bt-team">
     <h4>${t('battle.teamCheck', 'Your team against {mon}', { mon: speciesName(foe.f.species) })}</h4>
+    ${onMark && html`<p class="tiny faint bt-mark-hint">${t('battle.markHint', 'souldew can’t tell for sure who is out – tap the one in battle.')}</p>`}
     <div class="bt-team-head" aria-hidden="true"><span></span><span>${t('battle.deals', 'deals')}</span><span>${t('battle.takes', 'takes')}</span></div>
     <ul>${list.map((m) => {
       const mu = matchup({ types: typesOf(m.species, m), moves: movesOf(m.moves, false).map(({ id, info }) => ({ id, ...info })) }, foeSide, gen);
@@ -518,8 +713,14 @@ function TeamCheck({ team, out, foe, typesOf, movesOf, gen, hideFoeMoves = false
           : t('battle.takesTip', 'Hits it hardest: {move} ({mult})', { move: label(mu.takesBy), mult: multText(mu.takes) });
       // the one that is out: highlighted like the selected slot of a party menu (named for screen readers)
       return html`<li key=${m.key || m.species} class=${`${isOut ? 'out' : ''} ${down ? 'down' : ''}`} title=${isOut ? t('battle.out', 'in battle') : undefined}>
-        <span class="bt-team-mon"><${Sprite} id=${m.species} shiny=${m.shiny} size=${30} gen=${gen} /><span class="bt-team-name">${monName(m)}</span>
-          ${isOut ? html`<span class="sr-only">(${t('battle.out', 'in battle')})</span>` : down ? html`<span class="bt-team-tag down">${t('battle.fainted', 'fainted')}</span>` : ''}</span>
+        ${(() => {
+          const inner = html`<${Sprite} id=${m.species} shiny=${m.shiny} size=${30} gen=${gen} /><span class="bt-team-name">${monName(m)}</span>
+          ${isOut ? html`<span class="sr-only">(${t('battle.out', 'in battle')})</span>` : down ? html`<span class="bt-team-tag down">${t('battle.fainted', 'fainted')}</span>` : ''}`;
+          // (while the reader only guesses: a button – tap the one that is out)
+          return onMark && !down
+            ? html`<button type="button" class="bt-team-mon bt-mark" aria-pressed=${isOut} title=${t('battle.markOut', 'Mark {mon} as the one in battle', { mon: monName(m) })} onClick=${() => onMark(m)}>${inner}</button>`
+            : html`<span class="bt-team-mon">${inner}</span>`;
+        })()}
         ${mu.deals == null ? html`<span class="mult x1">–</span>` : html`<span class=${`mult ${multClass(mu.deals)}`} title=${dealsTip} aria-label=${dealsTip}>${multText(mu.deals)}</span>`}
         ${mu.takes == null ? html`<span class="mult x1">–</span>` : html`<span class=${`mult ${multClass(mu.takes)} foe`} title=${takesTip} aria-label=${takesTip}>${multText(mu.takes)}</span>`}
       </li>`;

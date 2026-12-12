@@ -5,21 +5,40 @@ import { restartRequest } from '/shared/restart.mjs';
 import { slotsOf } from '/shared/slots.mjs';
 
 /**
- * Which player of run `m` is on this computer (what the app stored via setMe) – only a slot the run has. Without
- * a stored choice: the host is p1, an imported invite the first player after them.
+ * Which player of run `m` is on this computer, when it is known – only a slot the run has: the run folder's record for
+ * this computer (server/lib/runme.mjs, `m.me` from the server – ticket #58), else what the app stored via setMe, else
+ * the only player of a solo run. null: not known (a run folder copied from another computer) – ask, don't guess.
  */
-export function mySlotIn(m) {
+export function knownSlotIn(m) {
   const slots = slotsOf(m);
+  if (slots.includes(m?.me?.slot)) return m.me.slot;
   try {
     const s = JSON.parse(globalThis.localStorage?.getItem(`sl-me-${m.id}`) ?? 'null');
     if (slots.includes(s)) return s;
   } catch { /* private mode, garbage */ }
-  return m.imported && slots.length > 1 ? 'p2' : 'p1';
+  return slots.length === 1 ? slots[0] : null;
 }
+
+/**
+ * The player to offer first when it isn't known: the one another computer played this run as (the run folder came
+ * from there), else the host p1 – an imported invite the first player after them.
+ */
+export function likelySlotIn(m) {
+  const slots = slotsOf(m);
+  const other = (m?.me?.others || []).find((o) => slots.includes(o.slot))?.slot;
+  return other || (m?.imported && slots.length > 1 ? 'p2' : 'p1');
+}
+
+/**
+ * Which player of run `m` is on this computer (knownSlotIn) – without a known choice the likely one (lists of runs,
+ * trophies: the open run asks instead, web/app.mjs).
+ */
+export const mySlotIn = (m) => knownSlotIn(m) || likelySlotIn(m);
 
 /**
  * Restart `oldManifest` (full manifest or just { id }) as a new run and build its games.
  * opts.rules: the old run's live doc rules (else they are read from its saved doc / manifest).
+ * opts.introSave: this computer's player starts from the intro save kept for the game (if there is one).
  * Resolves to { manifest, pack, mySlot, log }: the new full manifest, its invite pack
  * (what the other players import) and the slot this computer plays – the others keep theirs.
  * The caller should setRunId / setMe(mySlot, manifest.id) / reloadStatus afterwards.
@@ -42,7 +61,8 @@ export async function restartRun(oldManifest, opts = {}) {
     mySlot,
     gameTitle: hack?.name || (game ? gameTitle(game) : null),
   });
-  const res = await api.post('/api/runs/build', body);
+  // "Start from my intro save" (server/lib/introsave.mjs): only this computer's player, only their own save
+  const res = await api.post('/api/runs/build', opts.introSave ? { ...body, introSave: true, introSlot: mySlot } : body);
   // The Discord webhook is local (not part of the rules): carry this computer's over to the new run.
   try {
     const { webhook } = await api.get(`/api/runs/${old.id}/discord`);

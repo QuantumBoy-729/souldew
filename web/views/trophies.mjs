@@ -25,12 +25,13 @@ const ACH_ICON = {
   cemetery: 'grave', lavender: 'grave', bloodbath: 'grave', doubleTrouble: 'grave', starterDown: 'grave', tooSoon: 'grave', glowUp: 'grave',
   speedrun: 'clock', nightOwl: 'clock', tenthTime: 'reset', candyCrush: 'candy', nameGame: 'user', butterfingers: 'ball', zubat: 'ball',
   miltank: 'grave', garchomp: 'grave', kaboom: 'bolt', teleport: 'eye', roamer: 'eye', shinyDown: 'star', gyarados: 'star', feebas: 'ball', helix: 'crown', birdJesus: 'crown', tooMuchWater: 'globe',
+  modeWin: 'dice', rouletteOut: 'dice', bombOut: 'bolt',
   bidoof: 'crown', skillIssue: 'close', rival: 'user', magikarp: 'grave', rattata: 'grave', nuzlose: 'reset', starterTrio: 'ball', eevee: 'star',
 };
 const CAT_ICON = { journey: 'map', collection: 'ball', skill: 'bolt', soullink: 'link', randomizer: 'dice', fun: 'heart' };
 
 /** The rarity-coloured tile of an achievement. */
-function AchIcon({ a, size = 22 }) {
+export function AchIcon({ a, size = 22 }) {
   const shown = a.ok || !a.hidden;
   return html`<span class=${`ach-icon r-${a.rarity} ${a.ok ? 'got' : ''}`} aria-hidden="true">
     <${Icon} name=${shown ? ACH_ICON[a.id] || CAT_ICON[a.cat] : 'lock'} size=${size} /></span>`;

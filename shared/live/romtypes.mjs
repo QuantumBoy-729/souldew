@@ -19,7 +19,10 @@
 // the battle helper's catch chance (shared/catchrate.mjs): the game's own, so a hack or the randomizer's "minimum catch
 // rate" shows what the game really uses.
 import { listNdsFiles, ndsFile, parseNarc, ndsArm9, blzDecompress } from '../nds.mjs';
+import { byteTable } from './charmap.mjs';
 import { retailSingle } from '../typechart.mjs';
+import { nameKey } from './romspecies.mjs';
+import { baseCodeOf } from '../hackprofiles.mjs';
 
 const u32 = (b, o) => (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
 
@@ -42,11 +45,12 @@ function codes(table) {
 
 /** Gen 3 text of at most `n` bytes that ends with its terminator → string; null when a byte isn't a character. */
 function text3(rom, o, n, table) {
+  const tb = byteTable(table);
   let s = '';
   for (let k = 0; k < n && o + k < rom.length; k++) {
     const c = rom[o + k];
     if (c === 0xff) return s;
-    const ch = table[c.toString(16).toUpperCase().padStart(2, '0')];
+    const ch = tb[c];
     if (ch === undefined || ch.length !== 1) return null;
     s += ch;
   }
@@ -137,6 +141,93 @@ export function gbaBaseStats(rom, count) {
   return best && best.ok >= Math.min(count, 386) * 0.9 ? { offset: best.offset, stride: best.stride, types: best.types, rates: best.rates } : null;
 }
 
+// ---------------------------------------------------------------- abilities (GBA)
+
+/**
+ * Gen 3's ability numbers: Stench (1) … Air Lock – which the games number 77, after the unused Cacophony (76), where
+ * the app (PokeAPI, Gen 4 on) has Air Lock at 76 and no Cacophony (pokeemerald include/constants/abilities.h).
+ */
+const GEN3_ABILITIES = 77;
+const GEN3_RETAIL_IDS = { 76: 0, 77: 76 };
+
+/**
+ * The ability-name table of a GBA ROM (pokeemerald gAbilityNames: 13 bytes per name in the retail games, "-------"
+ * first): ability 1's name in one of the games' languages (`firsts`, any case), ability 2's (`seconds`) one entry on.
+ * → { offset, stride, names } (names[0] = the "none" entry) or null.
+ */
+export function gbaAbilityNames(rom, charset, firsts = [], seconds = []) {
+  const table = charset?.table || charset || {};
+  const code = codes(table);
+  const enc = (w) => [...w].map((c) => code[c]);
+  const words = [...new Set(firsts.flatMap((w) => [w, w.toUpperCase()]))].map(enc).filter((b) => b.length && b.every((x) => x !== undefined));
+  const second = new Set(seconds.map(nameKey).filter(Boolean));
+  if (!words.length || !second.size) return null;
+  const lead = new Set(words.map((b) => b[0]));
+  for (let o = 0; o + 64 < rom.length; o++) {
+    if (!lead.has(rom[o])) continue;
+    const w = words.find((b) => b.every((x, k) => rom[o + k] === x) && rom[o + b.length] === 0xff);
+    if (!w) continue;
+    for (let stride = w.length + 1; stride <= 32; stride++) {
+      const next = text3(rom, o + stride, stride, table);
+      if (next === null || !second.has(nameKey(next)) || o < stride) continue;
+      const start = o - stride;
+      const names = [];
+      for (let i = 0; i < 400 && start + (i + 1) * stride <= rom.length; i++) {
+        const n = text3(rom, start + i * stride, stride, table);
+        if (n === null) break;
+        names.push(n.trim());
+      }
+      if (names.length > GEN3_ABILITIES) return { offset: start, stride, names };
+    }
+  }
+  return null;
+}
+
+/**
+ * Each species' two abilities from a GBA base stats table in the retail layout (28 bytes: pokeemerald BaseStats
+ * .abilities[2] at +0x16, the growth rate 0–5 at +0x13), by the game's species number – the ability bit of a Pokémon
+ * picks one (shared/live/parse.mjs). `names` (gbaAbilityNames): the game's names, which tell the app's number of each
+ * of its abilities (`ids`: game number → the app's, where they differ; 0: none the app knows) – one it renamed or added
+ * is named as the game names it (`own`). Without the names: the retail numbers. `official` = the app's ability names
+ * per language. → { slots: [[a, b] | null], ids, own, max } or null (another layout, or numbers no game has).
+ */
+export function gbaAbilities(rom, base, names = null, official = []) {
+  if (!base || base.stride !== 28) return null;
+  const max = names ? names.names.length - 1 : GEN3_ABILITIES;
+  const slots = [null];
+  let n = 0;
+  let ok = 0;
+  for (let i = 1; i < base.types.length; i++) {
+    if (!base.types[i]) {
+      slots[i] = null;
+      continue;
+    }
+    const e = base.offset + i * 28;
+    const a = rom[e + 0x16];
+    const b = rom[e + 0x17];
+    n++;
+    if (a >= 1 && a <= max && b <= max && rom[e + 0x13] <= 5) ok++;
+    slots[i] = [a <= max ? a : 0, b <= max ? b : 0];
+  }
+  if (!n || ok < n * 0.9) return null;
+  if (!names) return { slots, ids: { ...GEN3_RETAIL_IDS }, own: {}, max };
+  const ids = {};
+  const own = {};
+  const top = Math.max(0, ...official.map((l) => (l ? l.length - 1 : 0)));
+  const known = (id, k) => official.some((l) => nameKey(l?.[id]) === k);
+  for (let id = 1; id <= max; id++) {
+    const k = nameKey(names.names[id]);
+    if (!k) ids[id] = 0;
+    else if (!known(id, k)) {
+      let other = 0;
+      for (let j = 1; j <= top && !other; j++) if (known(j, k)) other = j;
+      if (other) ids[id] = other;
+      else own[id] = names.names[id];
+    }
+  }
+  return { slots, ids, own, max };
+}
+
 /**
  * Game Boy base data: Bulbasaur's entry (dex 1, then its stats), 28 bytes per species in Gen 1, 32 in Gen 2; the catch
  * rate right after the two types (pokered/pokecrystal data/pokemon/base_stats: dex, stats, types, catch rate).
@@ -150,12 +241,14 @@ function gbBaseStats(rom, gen) {
     if (rom[o + size] !== 2 || rom[o + 2 * size] !== 3) continue; // Ivysaur and Venusaur after it, by dex number
     const out = [];
     const rates = [];
+    const stats = {}; // (the stats themselves, in the game's order: the live team's stat check – shared/live/selfcheck.mjs)
     const last = gen === 1 ? 150 : 251; // (Gen 1 keeps Mew apart)
     for (let i = 0; i < last; i++) {
       const e = o + i * size;
       if (rom[e] !== i + 1) break;
       out[i + 1] = [rom[e + t], rom[e + t + 1]];
       rates[i + 1] = rom[e + t + 2];
+      stats[i + 1] = Array.from(rom.subarray(e + 1, e + t));
     }
     // Gen 1 keeps Mew's entry apart (MewBaseStats): dex 151 with 100 in every stat
     if (gen === 1) {
@@ -163,11 +256,12 @@ function gbBaseStats(rom, gen) {
         if (rom[m] === 151 && [1, 2, 3, 4, 5].every((k) => rom[m + k] === 100)) {
           out[151] = [rom[m + t], rom[m + t + 1]];
           rates[151] = rom[m + t + 2];
+          stats[151] = Array.from(rom.subarray(m + 1, m + t));
           break;
         }
       }
     }
-    if (out.length > last * 0.9) return { offset: o, stride: size, types: out, rates };
+    if (out.length > last * 0.9) return { offset: o, stride: size, types: out, rates, stats };
   }
   return null;
 }
@@ -209,9 +303,10 @@ function tripleCharts(rom, { gb = false, maxId = 0x40, min = 60 } = {}) {
   const out = [];
   const ok = (a, b, m) => a < maxId && b < maxId && (m === 0 || m === 5 || m === 20) && !(a === 0 && b === 0);
   const dead = [0, 0, 0]; // per alignment: a run that came to nothing ends here – a start inside it would too
-  for (let o = 0; o + 3 < rom.length; o++) {
-    if (o < dead[o % 3] || !ok(rom[o], rom[o + 1], rom[o + 2])) continue;
-    const cells = new Float32Array(64 * 64).fill(-1);
+  // one pass over the run from `o`: where it ends and how many triples it holds – the cells are filled in only for a
+  // run that is a chart (a 64 × 64 table made for every candidate start took most of a 32 MB ROM's scan: seconds on a
+  // slow PC, ticket #52)
+  const walk = (o, cells = null) => {
     let p = o;
     let n = 0;
     while (p + 2 < rom.length) {
@@ -226,12 +321,21 @@ function tripleCharts(rom, { gb = false, maxId = 0x40, min = 60 } = {}) {
         continue;
       }
       if (!ok(a, rom[p + 1], rom[p + 2])) break;
-      const k = a * 64 + rom[p + 1];
-      if (cells[k] < 0) cells[k] = rom[p + 2] / 10;
+      if (cells) {
+        const k = a * 64 + rom[p + 1];
+        if (cells[k] < 0) cells[k] = rom[p + 2] / 10;
+      }
       n++;
       p += 3;
     }
+    return { p, n };
+  };
+  for (let o = 0; o + 3 < rom.length; o++) {
+    if (o < dead[o % 3] || !ok(rom[o], rom[o + 1], rom[o + 2])) continue;
+    const { p, n } = walk(o);
     if (rom[p] === 0xff && n >= min) {
+      const cells = new Float32Array(64 * 64).fill(-1);
+      walk(o, cells);
       out.push({ offset: o, cells, n });
       o = p;
     } else dead[o % 3] = p;
@@ -388,12 +492,14 @@ export function ndsOverlays(rom) {
   return out;
 }
 
-function dsPersonal(rom, gen, files, code) {
+function dsPersonal(rom, gen, files, code, more = 0) {
   const path = gen === 5 ? 'a/0/1/6' : /^IP[KG]$/.test(code) ? 'a/0/0/2' : (files.find((f) => /^poketool\/personal(_\w+)?\/pl_personal\.narc$/.test(f.path)) || files.find((f) => /^poketool\/personal(_\w+)?\/personal\.narc$/.test(f.path)))?.path;
   const narc = path ? ndsFile(rom, path, files) : null;
   if (!narc) return null;
   const parts = parseNarc(narc);
-  const count = gen === 5 ? 649 : 493;
+  // (`more`: a Gen 5 hack with species of its own past 649 – romspecies.mjs gen5Species `count` – keeps their entries
+  // right after them, its forms after those)
+  const count = gen === 5 ? Math.max(649, Math.min(more, parts.length - 1)) : 493;
   if (parts.length < count) return null;
   const out = [];
   const rates = [];
@@ -402,6 +508,21 @@ function dsPersonal(rom, gen, files, code) {
     rates[i] = out[i] ? parts[i][8] : 0; // (PKHeX PersonalInfo4/5: CatchRate at 0x08)
   }
   return { path, types: out, rates, forms: gen === 5 ? personalForms(parts, count) : [] };
+}
+
+/** dsPersonal()'s lists re-keyed by `national(i)` (a hack's own species numbers → the National Dex's; 0: left out). */
+function byNational(p, national) {
+  const types = [];
+  const rates = [];
+  const forms = [];
+  for (let i = 1; i < p.types.length; i++) {
+    const id = national(i);
+    if (!id || types[id]) continue;
+    types[id] = p.types[i];
+    rates[id] = p.rates[i];
+    if (p.forms[i]) forms[id] = p.forms[i];
+  }
+  return { ...p, types, rates, forms };
 }
 
 /**
@@ -571,9 +692,14 @@ function gbaTypes(rom, opts) {
     });
   }
   const own = Object.keys(labels).length;
+  // each species' abilities – the retail engine's base stats only (an expanded engine keeps three, a hidden one among
+  // them, and its Pokémon pick theirs another way)
+  const official = opts.abilityNames || [];
+  const abilities = sp?.engine === 'expanded' ? null : gbaAbilities(rom, base, gbaAbilityNames(rom, opts.gen3Charset, official.map((l) => l?.[1]).filter(Boolean), official.map((l) => l?.[2]).filter(Boolean)), official);
   return {
     gen: 3, keys, labels, species, catchRates: catchRatesBy(base.rates, national, species), chart, moves, fairy: keys.includes('fairy') && Object.values(species).some((t) => t.includes('fairy')), own,
-    source: { baseStats: base.offset, stride: base.stride, names: names?.offset ?? null, chart: c ? c.offset : null, moves: mt?.offset ?? null, shift },
+    ...(abilities ? { abilities } : {}),
+    source: { baseStats: base.offset, stride: base.stride, names: names?.offset ?? null, chart: c ? c.offset : null, moves: mt?.offset ?? null, shift, abilities: abilities ? abilities.max : null },
   };
 }
 
@@ -595,16 +721,20 @@ function gbTypes(rom) {
   if (Object.keys(species).length < base.types.length * 0.9) return null;
   const idOf = (k) => { const i = keys.indexOf(k); return i >= 0 ? i : undefined; };
   const c = pickChart(tripleCharts(rom, { gb: true, maxId: 0x1c, min: 60 }).map(fromTriples), idOf, g, 0x1c);
-  return { gen: g, keys, labels: {}, species, catchRates: catchRatesBy(base.rates, (i) => i, species), chart: c ? chartByKey(c.mult, keys) : null, moves: null, fairy: false, own: 0, source: { baseStats: base.offset, chart: c ? c.offset : null } };
+  return { gen: g, keys, labels: {}, species, catchRates: catchRatesBy(base.rates, (i) => i, species), chart: c ? chartByKey(c.mult, keys) : null, moves: null, fairy: false, own: 0, stats: base.stats, source: { baseStats: base.offset, chart: c ? c.offset : null } };
 }
 
-function dsTypes(rom) {
-  const code = String.fromCharCode(...rom.subarray(0x0c, 0x10)).slice(0, 3);
+function dsTypes(rom, opts = {}) {
+  const code = baseCodeOf(String.fromCharCode(...rom.subarray(0x0c, 0x10))).slice(0, 3);
   if (!/^[A-Z0-9]{3}$/.test(code)) return null;
   const gen = /^IR[ABDE]$/.test(code) ? 5 : 4;
   const files = listNdsFiles(rom);
-  const p = dsPersonal(rom, gen, files, code);
-  if (!p) return null;
+  // a Gen 5 hack with Pokémon past 649 (romspecies.mjs gen5Species: `map` by their names): their entries by the
+  // National Dex numbers the map gives – the others keep theirs
+  const sp = gen === 5 && opts.speciesMap?.gen === 5 && opts.speciesMap.map ? opts.speciesMap : null;
+  const p0 = dsPersonal(rom, gen, files, code, sp ? sp.count : 0);
+  if (!p0) return null;
+  const p = sp ? byNational(p0, (i) => (i <= 649 ? i : sp.map[i] || (sp.unknown?.[i] ? (opts.fakemon || 20000) + i : 0))) : p0;
   const names = gen === 5 ? TYPES5 : TYPES34;
   // Fairy: a Gen 4 '???' that a Pokémon really has (no retail Pokémon of #1–493 is '???'), Gen 5's type 17
   const fairyId = gen === 5 ? 17 : 9;

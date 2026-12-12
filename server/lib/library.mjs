@@ -1,15 +1,17 @@
 // Game library: scans the library folder(s) for ROMs and patches (also inside .zip files),
 // identifies them by header + CRC32 and matches them to the catalog. Results are cached.
-import { readdirSync, statSync, readFileSync, existsSync, mkdirSync, copyFileSync, openSync, readSync, closeSync, realpathSync, renameSync, rmSync } from 'node:fs';
+import { readdirSync, statSync, readFileSync, existsSync, mkdirSync, openSync, readSync, closeSync, realpathSync, renameSync, rmSync } from 'node:fs';
+import { copyFile, open } from 'node:fs/promises';
 import { join, extname, basename, resolve, dirname, isAbsolute, posix, win32 } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { listZip, readZipEntry, extractZipEntry, entryFileName, freeBytes, inflateRatioTooHigh } from './zip.mjs';
-import { APP_ROOT, DATA_DIR, DEV, LIBRARY_DIR, SHARED_DIR } from './paths.mjs';
+import { APP_ROOT, DATA_DIR, DEV, LIBRARY_DIR, SHARED_DIR, currentPath } from './paths.mjs';
 import { crc32Hex } from '../../shared/checksum.mjs';
-import { writeFileAtomic, httpError, safeFileName, isInside, samePath } from './fsutil.mjs';
-import { identifyRom, matchCatalog, ROM_EXTENSIONS, PATCH_EXTENSIONS, CTR_EXTENSIONS, isCtrExt } from '../../shared/romid.mjs';
+import { writeFileAtomic, httpError, safeFileName, isInside, realInside, samePath, renameRetry } from './fsutil.mjs';
+import { identifyRom, matchCatalog, matchHackHeader, ROM_EXTENSIONS, PATCH_EXTENSIONS, CTR_EXTENSIONS, isCtrExt } from '../../shared/romid.mjs';
 import { identifyCtr, identifyCtrBytes } from '../../shared/ctr.mjs';
+import { gameTitleIdOf, updateStatus, pickUpdate } from '../../shared/ctr/update.mjs';
 import { wasPicked, insideAny } from './grants.mjs';
 import { describePatch, detectPatchFormat } from '../../shared/patchers.mjs';
 import { nameVersion, compareVersions, patchFamily } from '../../shared/patchname.mjs';
@@ -33,7 +35,8 @@ export function catalog() {
 }
 
 export function libraryRoots(config = {}) {
-  const roots = [LIBRARY_DIR, ...(config.libraryFolders || [])];
+  // (currentPath: a folder noted before the data folder moved, where it is now)
+  const roots = [LIBRARY_DIR, ...(config.libraryFolders || []).map((f) => currentPath(f))];
   if (DEV) roots.push(APP_ROOT);
   return [...new Set(roots.map((r) => resolve(r)))];
 }
@@ -68,9 +71,12 @@ export function resolveId(id, config = {}) {
   const cut = s.indexOf('::');
   const file = cut < 0 ? s : s.slice(0, cut);
   const entry = cut < 0 ? undefined : s.slice(cut + 2);
-  const abs = resolve(file);
+  // (an id from before the data folder moved – a run's library game, the page's last choice – is the file in its new place)
+  const abs = resolve(currentPath(file));
   const roots = libraryRoots(config);
-  if (!roots.some((r) => isInside(abs, r))) throw httpError(403, 'The file is not in a library folder', 'notInLibrary');
+  // follow links (same as approvedImportPath / insideAny) – a symlink under a library root that points
+  // elsewhere must not pass a lexical isInside check and then serve /api/library/rom outside the root
+  if (!roots.some((r) => realInside(abs, r))) throw httpError(403, 'The file is not in a library folder', 'notInLibrary');
   if (!existsSync(abs)) throw httpError(404, `File not found: ${basename(abs)}`, 'fileNotFoundNamed', { name: basename(abs) });
   return { abs, entry };
 }
@@ -95,40 +101,80 @@ function headOf(path, len = 0x200) {
 }
 
 /**
- * A 3DS file: identified from a few header reads (shared/ctr.mjs) – no CRC32, these files are 1–4 GB. null for
- * anything that isn't a playable 3DS game file: no 3DS header, or an update / DLC / system title (those are installed
- * in Azahar, not played from the library).
+ * A 3DS file: identified from a few header reads (shared/ctr.mjs) – no CRC32, these files are 1–4 GB. A game, or a
+ * game's update (kind 'update': attached to its game – scanLibrary's ctrUpdates, installed by souldew's player, see
+ * server/lib/ctrupdate.mjs); null for anything else (no 3DS header, DLC, a system title); undefined when the file can't
+ * be read right now.
  */
-export function ctrInfo(path, ext) {
+export function ctrEntry(path, ext) {
   let fd;
+  let ioError = null;
   try {
     fd = openSync(path, 'r');
     const readAt = (o, n) => {
       const b = Buffer.alloc(n);
-      const got = readSync(fd, b, 0, n, o);
-      return new Uint8Array(b.buffer, b.byteOffset, got);
+      try {
+        return new Uint8Array(b.buffer, b.byteOffset, readSync(fd, b, 0, n, o));
+      } catch (e) {
+        ioError = e;
+        throw e;
+      }
     };
     const info = identifyCtr(readAt, ext);
-    if (!info || notPlayable(info)) return null;
+    // (a file that couldn't be read – a scanner holding it, a copy still running: undefined, not "no game" – the index
+    // must not remember that, or the game stays missing from the library until the file changes)
+    if (ioError) return undefined;
+    if (!info || ['dlc', 'system'].includes(info.kind)) return null;
     return { ...info, crc: null };
   } catch {
-    return null;
+    return undefined;
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
 }
 
-/** Updates, DLC and system titles: installed in Azahar, not played from the library. */
+/** A playable 3DS game file (ctrEntry without updates); null / undefined as there. */
+export function ctrInfo(path, ext) {
+  const info = ctrEntry(path, ext);
+  return info && notPlayable(info) ? null : info;
+}
+
+/** Updates, DLC and system titles: not played from the library (an update goes with its game). */
 const notPlayable = (info) => ['update', 'dlc', 'system'].includes(info?.kind);
+
+/**
+ * A 3DS update file as the library lists it (scanLibrary's ctrUpdates): which game it belongs to (`gameTitleId`, the
+ * catalog's `gameId`), its title version ("v2.2.0") and – for the latest update of a Pokémon game – the version the game
+ * shows ("1.2"), whether souldew can install it (`encrypted`: no), and `detached` (the player took it off the game).
+ */
+function updateEntry(info, { id, name, file, size, container = null }, cat, detached) {
+  const gameTitleId = gameTitleIdOf(info.titleId);
+  const status = updateStatus(gameTitleId, info.version ?? null);
+  return {
+    id, name, file, size, container, system: '3ds', format: info.format, titleId: info.titleId, gameTitleId,
+    version: info.version ?? null, versionText: status.versionText, gameVersion: status.gameVersion, latest: status.latest,
+    encrypted: !!info.encrypted,
+    gameId: matchCatalog({ system: '3ds', code: info.code, titleId: gameTitleId }, cat)?.game?.id || null,
+    detached: !!detached,
+  };
+}
+
+/** What a 3DS game in the library shows of its update (null: none in the library). */
+export function updateSummary(u) {
+  if (!u) return null;
+  const { id, name, version, versionText, gameVersion, latest, encrypted, format } = u;
+  return { id, name, version, versionText, gameVersion, latest, encrypted, format, tracking: updateStatus(u.gameTitleId, version).tracking };
+}
 
 /** How much of a zipped 3DS game is inflated to identify it: its NCSD header and the game's NCCH header (at 0x4000). */
 const CTR_HEAD = 0x10000;
 
 /**
  * The 3DS games inside a zip (a 3DS game is 1–4 GB – only its first 64 KB are inflated): [{ entry, ext, info }], info as
- * ctrInfo gives it. Updates / DLC, entries that aren't 3DS files and entries souldew can't unpack are left out.
+ * ctrInfo gives it. DLC, entries that aren't 3DS files and entries souldew can't unpack are left out – updates too,
+ * unless `updates` (a zip the player adds: its update is unpacked into the library like a game).
  */
-export function zipCtrGames(path, entries = null) {
+export function zipCtrGames(path, entries = null, { updates = false } = {}) {
   if (!entries) {
     try {
       entries = listZip(path);
@@ -143,7 +189,7 @@ export function zipCtrGames(path, entries = null) {
     try {
       const head = readZipEntry(path, e, { prefix: CTR_HEAD });
       const info = identifyCtrBytes(new Uint8Array(head.buffer, head.byteOffset, head.length), ext);
-      if (info && !notPlayable(info)) out.push({ entry: e, ext, info: { ...info, crc: null } });
+      if (info && (!notPlayable(info) || (updates && info.kind === 'update'))) out.push({ entry: e, ext, info: { ...info, crc: null } });
     } catch {
       // damaged entry – not offered
     }
@@ -228,9 +274,11 @@ function unpackError(e, name, size, dir) {
 function describeRom(info, cat) {
   const m = matchCatalog(info, cat);
   // a ROM that was patched before it was added (Too Many Types from a download site): its CRC32 is a known version
-  // of a hack – the run gets the hack, not only the base game it shares its header with
-  const hack = info.crc ? (cat.hacks || []).find((h) => (h.romCrc32 || []).includes(info.crc)) : null;
-  return { ...info, gameId: m?.game?.id || null, exact: !!m?.exact, hackId: hack?.id || null };
+  // of a hack – the run gets the hack, not only the base game it shares its header with. A hack that names itself in
+  // the header (Pokémon Quetzal: "PKM QUETZAL" with Emerald's code) is that hack in every version.
+  const hack = (info.crc ? (cat.hacks || []).find((h) => (h.romCrc32 || []).includes(info.crc)) : null) || matchHackHeader(info, cat);
+  // a hack with a game code of its own (Boundless Black 2's IMWE) matches no base game by its header: it is its base game
+  return { ...info, gameId: m?.game?.id || (hack && !m ? hack.baseGameId || null : null), exact: !!m?.exact, hackId: hack?.id || null };
 }
 
 /** Scan all library folders. Fast after the first run thanks to the index cache. */
@@ -241,6 +289,8 @@ export function scanLibrary(config = {}) {
   const roms = [];
   const patches = [];
   const zipped = []; // 3DS games inside zips – played once unpacked (unpackZipGames)
+  const updates = []; // 3DS game updates – each goes with its game (souldew's player installs it, server/lib/ctrupdate.mjs)
+  const detached = new Set((Array.isArray(config.ctrUpdatesDetached) ? config.ctrUpdatesDetached : []).map((p) => resolve(String(p))));
   const seen = new Set(); // nested / overlapping library folders would list files twice
   const patchTime = new Map(); // patch → mtime of its file (or zip), to tell which of two versions came later
 
@@ -269,9 +319,11 @@ export function scanLibrary(config = {}) {
       const ext = extname(name).slice(1).toLowerCase();
       const cacheKey = `${path}|${st.size}|${st.mtimeMs}`;
       if (isCtrExt(ext)) {
-        const info = index[cacheKey] !== undefined ? index[cacheKey] : ctrInfo(path, ext);
+        // (indexes before 2.8.3 kept null for update files – a null is read again, a few header bytes)
+        const info = index[cacheKey] != null ? index[cacheKey] : ctrEntry(path, ext);
         nextIndex[cacheKey] = info;
-        if (info) roms.push(describeRom({ id: makeId(path), name, file: path, size: st.size, container: null, ...info }, cat));
+        if (info?.kind === 'update') updates.push(updateEntry(info, { id: makeId(path), name, file: path, size: st.size }, cat, detached.has(resolve(path))));
+        else if (info) roms.push(describeRom({ id: makeId(path), name, file: path, size: st.size, container: null, ...info }, cat));
       } else if (ROM_EXTENSIONS.includes(ext)) {
         let info = index[cacheKey];
         if (!info) {
@@ -367,7 +419,9 @@ export function scanLibrary(config = {}) {
     // a hack the catalog doesn't know: its versions are told together by the file name ("Crest v1.bps", "Crest v2.bps")
     if (!p.hackId) p.family = patchFamily(p.name);
   }
-  return { roms, patches: newestFirst(patches, patchTime), zipped: zipped.filter((z) => !unpacked.has(ctrKey(z))), roots: libraryRoots(config), libraryDir: LIBRARY_DIR };
+  // each 3DS game with the update it plays with (the newest one souldew can install)
+  for (const r of roms) if (r.system === '3ds' && r.kind === 'game') r.update = updateSummary(pickUpdate(updates, r.titleId));
+  return { roms, patches: newestFirst(patches, patchTime), zipped: zipped.filter((z) => !unpacked.has(ctrKey(z))), ctrUpdates: updates, roots: libraryRoots(config), libraryDir: LIBRARY_DIR };
 }
 
 /**
@@ -699,8 +753,9 @@ export function approvedFolder(p, config = {}) {
  * (approvedImportPath) – checked for all of them before the first one is copied: a refused batch throws right away.
  * A zip with a 3DS game in it isn't copied: the game is unpacked into the library instead (unpackZipGames, `onUnpack`
  * follows it) – the zip itself only when it holds other ROMs or patches too. → a Promise of the library files added.
+ * `skipped` collects the files it didn't take: { name, why: 'archive' (a .7z / .rar – souldew can't unpack them) | 'type' }.
  */
-export function importFiles(paths, config = {}, { roots, onUnpack = null } = {}) {
+export function importFiles(paths, config = {}, { roots, onUnpack = null, skipped = [] } = {}) {
   if (!Array.isArray(paths)) throw httpError(400, 'Invalid path', 'badPath');
   const allowedRoots = roots || importRoots(config);
   const files = paths.map((p) => approvedImportPath(p, config, { roots: allowedRoots }));
@@ -709,7 +764,10 @@ export function importFiles(paths, config = {}, { roots, onUnpack = null } = {})
     const added = [];
     for (const p of files) {
       const ext = extname(p).slice(1).toLowerCase();
-      if (![...ROM_EXTENSIONS, ...CTR_EXTENSIONS, ...PATCH_EXTENSIONS, 'zip'].includes(ext)) continue;
+      if (![...ROM_EXTENSIONS, ...CTR_EXTENSIONS, ...PATCH_EXTENSIONS, 'zip'].includes(ext)) {
+        skipped.push({ name: basename(p), why: OTHER_ARCHIVES.includes(ext) ? 'archive' : 'type' });
+        continue;
+      }
       if (ext === 'zip') {
         let entries = [];
         try {
@@ -717,18 +775,128 @@ export function importFiles(paths, config = {}, { roots, onUnpack = null } = {})
         } catch {
           // not readable as a zip: copied as before, the scan skips it
         }
-        const games = zipCtrGames(p, entries);
+        const games = zipCtrGames(p, entries, { updates: true });
         if (games.length) {
           added.push(...await unpackZipGames(p, { games, onUnpack }));
           if (!zipHasOther(entries)) continue;
         }
       }
       const target = join(LIBRARY_DIR, basename(p));
-      if (resolve(p) !== resolve(target)) copyFileSync(p, target);
+      if (resolve(p) !== resolve(target)) await copyIntoLibrary(p, target);
       added.push(target);
     }
     return added;
   })();
+}
+
+/**
+ * Take a 3DS update off its game ("Remove" in the game's details): souldew's own copy in the library folder is deleted
+ * (the player's original stays where it was), a file in an included folder – the player's own – is only marked
+ * (config.ctrUpdatesDetached, by path). → { deleted, ctrUpdatesDetached: the new list }. Throws 400 for anything that
+ * isn't a 3DS update in the library.
+ */
+export function removeCtrUpdate(id, config = {}) {
+  const { abs, entry } = resolveId(id, config);
+  if (entry || ctrEntry(abs, extname(abs).slice(1).toLowerCase())?.kind !== 'update') throw httpError(400, 'Not a 3DS game update', 'notCtrUpdate');
+  const list = (Array.isArray(config.ctrUpdatesDetached) ? config.ctrUpdatesDetached : []).filter((p) => typeof p === 'string' && existsSync(p));
+  if (isInside(abs, LIBRARY_DIR)) {
+    rmSync(abs, { force: true });
+    return { deleted: true, ctrUpdatesDetached: list.filter((p) => !samePath(p, abs)) };
+  }
+  return { deleted: false, ctrUpdatesDetached: [...new Set([...list, abs])] };
+}
+
+/** Archives souldew can't unpack (a 3DS game often comes in one): said so instead of skipped without a word. */
+export const OTHER_ARCHIVES = ['7z', 'rar'];
+
+/** Bytes compared between a copy and its original: this many pieces spread over the file, the end always. */
+const VERIFY_PIECES = 64;
+const VERIFY_PIECE = 64 * 1024;
+
+/**
+ * Copy `src` to `target` so that `target` is never a half file (ticket #19): a 3DS game is 1–4 GB, and the copy used to
+ * run on the app's main thread right into the library – the window froze for its whole length, and closing souldew
+ * meanwhile left a cut-off game under its real name (on Windows even at its full size, the rest never written), which the
+ * next start listed as ready and which played as a black screen. Now: off the main thread into a hidden part file
+ * next to the target (the scan skips names starting with a dot), the part compared with the original (size and pieces
+ * spread over the whole file), then renamed. A failure leaves nothing behind. (`copy`: tests stand in for the copy.)
+ */
+export async function copyIntoLibrary(src, target, { pieces = VERIFY_PIECES, copy = copyFile } = {}) {
+  const dir = dirname(target);
+  const name = basename(target);
+  const part = join(dir, `.${name}.${process.pid}.import`);
+  const size = statSync(src).size;
+  const free = freeBytes(dir);
+  if (free !== null && free < size + SPACE_MARGIN) {
+    throw httpError(507, `Not enough free disk space for ${name}: it needs ${gb(size)}, ${gb(free)} are free`, 'diskFull', { name, need: gb(size), free: gb(free) });
+  }
+  rmSync(part, { force: true });
+  try {
+    await copy(src, part);
+    await sameBytes(src, part, size, pieces);
+    renameRetry(part, target);
+  } catch (e) {
+    rmSync(part, { force: true });
+    if (e.status) throw e;
+    if (e.code === 'ENOSPC') throw httpError(507, `Not enough free disk space for ${name}`, 'diskFull', { name, need: gb(size), free: gb(freeBytes(dir) || 0) });
+    throw httpError(500, `${name} couldn’t be copied (${e.code || e.message})`, 'importFailed', { name, why: e.code || e.message });
+  }
+}
+
+/** Does `copy` hold what `src` holds? Its size, and `pieces` pieces spread over the file (the end always). Throws. */
+async function sameBytes(src, copy, size, pieces) {
+  const [a, b] = await Promise.all([open(src, 'r'), open(copy, 'r')]);
+  try {
+    if ((await b.stat()).size !== size) throw httpError(500, 'The copy is incomplete', 'importVerify', { name: basename(copy) });
+    const len = Math.min(VERIFY_PIECE, size);
+    const at = new Set([0, Math.max(0, size - len)]);
+    for (let i = 1; i < pieces - 1; i++) at.add(Math.floor(((size - len) * i) / (pieces - 1)));
+    const ba = Buffer.alloc(len);
+    const bb = Buffer.alloc(len);
+    for (const o of at) {
+      const [ra, rb] = await Promise.all([a.read(ba, 0, len, o), b.read(bb, 0, len, o)]);
+      if (ra.bytesRead !== rb.bytesRead || !ba.subarray(0, ra.bytesRead).equals(bb.subarray(0, rb.bytesRead))) {
+        throw httpError(500, 'The copy differs from the original', 'importVerify', { name: basename(copy) });
+      }
+    }
+  } finally {
+    await Promise.all([a.close(), b.close()]);
+  }
+}
+
+/** Does process `pid` still run? (the souldew that is copying it right now) */
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM'; // (runs, as another user)
+  }
+}
+
+/**
+ * What a copy, an unpack or an upload that never finished left in a folder (souldew closed meanwhile): the hidden
+ * `.name.<pid>.import` / `.name.<pid>.part` and `name.<pid>.upload` of another (ended) souldew. → the names removed.
+ */
+export function removeStaleParts(dir = LIBRARY_DIR, pid = process.pid) {
+  const removed = [];
+  let names = [];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return removed;
+  }
+  for (const n of names) {
+    const m = /^\..+\.(\d+)\.(?:import|part)$/.exec(n) || /^.+\.(\d+)\.upload$/.exec(n) || /^\.upload-(\d+)-[0-9a-f]+\.zip$/.exec(n);
+    if (!m || Number(m[1]) === pid || alive(Number(m[1]))) continue;
+    try {
+      rmSync(join(dir, n), { force: true });
+      removed.push(n);
+    } catch {
+      // still held (another souldew copying right now) – the next start tries again
+    }
+  }
+  return removed;
 }
 
 /**
@@ -744,7 +912,7 @@ export async function placeUploadedZip(tmp, target, { onUnpack = null } = {}) {
     } catch {
       // not readable as a zip: kept as it came, the scan skips it
     }
-    const games = zipCtrGames(tmp, entries);
+    const games = zipCtrGames(tmp, entries, { updates: true });
     const added = games.length ? await unpackZipGames(tmp, { games, onUnpack }) : [];
     if (!games.length || zipHasOther(entries)) {
       renameSync(tmp, target);
@@ -775,6 +943,7 @@ export async function unpackLibraryZip(id, config = {}, { onUnpack = null } = {}
 export function uploadTarget(name) {
   let safe = safeFileName(name, { fallback: '', maxBytes: 200 }); // file systems allow 255 bytes per name
   const ext = extname(safe).slice(1).toLowerCase();
+  if (OTHER_ARCHIVES.includes(ext)) throw httpError(400, 'souldew can’t unpack .7z / .rar archives', 'archiveUnsupported', { name: safe });
   if (![...ROM_EXTENSIONS, ...CTR_EXTENSIONS, ...PATCH_EXTENSIONS, 'zip'].includes(ext)) throw httpError(400, 'Only ROMs (.gb/.gbc/.gba/.nds/.3ds/.cci/.cxi/.cia/.3dsx), patches or .zip', 'uploadType');
   if (safe.startsWith('.')) safe = `_${safe.slice(1)}`; // hidden files are skipped by the library scan
   mkdirSync(LIBRARY_DIR, { recursive: true });

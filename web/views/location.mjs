@@ -6,7 +6,9 @@ import { useApp } from '../lib/ui.mjs';
 import { t, currentLang } from '../lib/i18n.mjs';
 import { speciesName, gen4data, setRomSpecies, setRomTypes } from '../lib/data.mjs';
 import { readLocation, readMusicInfo, locationLabel, sameLocation, canReadLocation, placeName } from '/shared/live/location.mjs';
-import { pairState, encounter, players as getPlayers, slotsOf, isNuzlocke, genOfRun, setRomPlaces, areaForPlace } from '../lib/run.mjs';
+import { watchRomData } from '../lib/romdata.mjs';
+import { diag } from '../lib/diag.mjs';
+import { pairState, encounter, players as getPlayers, slotsOf, isNuzlocke, isTogether, genOfRun, setRomPlaces, areaForPlace } from '../lib/run.mjs';
 
 let MAPS = null; // shared/data/maps.json once loaded
 let LOC = null; // { loc2, loc3, loc6, loc7 } for the names
@@ -32,22 +34,33 @@ export function loadRomLocations(src) {
   setRomPlaces(null); // (another game's names don't apply any more)
   setRomSpecies(null);
   setRomTypes(null);
-  const p = fetch(`/api/rom/locations?src=${encodeURIComponent(src)}`)
-    .then((r) => (r.ok ? r.json() : null))
-    .catch(() => null)
-    .then((j) => {
-      if (ROMLOC.src !== src) return;
-      Object.assign(ROMLOC, {
-        data: j?.data || null, species: j?.species || null, wram: j?.wram || null, gbMaps: j?.gbMaps || null, pending: false,
-        own: { items: j?.items || null, moves: j?.moves || null, types: j?.types || null, caps: j?.caps || null, capsWhy: j?.capsWhy || null, header: j?.header || null, vanilla: j ? j.vanilla !== false : null },
-      });
-      setRomPlaces(ROMLOC.data); // catches made now are named like the sign names their place
-      setRomSpecies(ROMLOC.species); // a ROM hack's own Pokémon get the game's names
-      setRomTypes(j?.types || null); // … and the game's types (names, chart, Fairy, a hack's own)
-    });
+  // (the first answer right away; while the server couldn't read the file, it is asked again in the background)
+  const t0 = Date.now();
+  const p = new Promise((done) => {
+    watchRomData(src, (j) => {
+      // (every answer in the diagnostics: how long the scan took, and why one failed – ticket #52 showed only its effect)
+      diag('romdata', { ms: Date.now() - t0, header: !!j?.header, vanilla: j ? j.vanilla ?? null : null, engine: j?.species?.engine || null, failed: j ? j.failed || null : 'no answer' });
+      applyRomData(src, j);
+      done();
+    }, { current: () => ROMLOC.src === src }).finally(done);
+  });
   ROMLOC.p = p;
   return p;
 }
+
+function applyRomData(src, j) {
+  if (ROMLOC.src !== src) return;
+  // (`failed`: the server's scan gave up – a retail ROM is still read with the app's own tables, a modified one isn't
+  // read at all: web/views/play.mjs, ticket #52)
+  Object.assign(ROMLOC, {
+    data: j?.data || null, species: j?.species || null, wram: j?.wram || null, gbMaps: j?.gbMaps || null, pending: false,
+    own: { items: j?.items || null, moves: j?.moves || null, types: j?.types || null, caps: j?.caps || null, capsWhy: j?.capsWhy || null, header: j?.header || null, vanilla: j ? (j.failed ? j.vanilla === true : j.vanilla !== false) : null, layout3: j?.layout3 || null, failed: j?.failed || null, bosses: j?.bosses || null },
+  });
+  setRomPlaces(ROMLOC.data); // catches made now are named like the sign names their place
+  setRomSpecies(ROMLOC.species); // a ROM hack's own Pokémon get the game's names
+  setRomTypes(j?.types || null); // … and the game's types (names, chart, Fairy, a hack's own)
+}
+
 
 /**
  * The game session ended: its ROM's types and species names don't apply to whatever is shown next (another run's
@@ -59,7 +72,7 @@ export function resetRomData() {
   setRomSpecies(null);
 }
 
-/** The running ROM's species table (romSpecies(): { engine, map, unknown } – GBA only), null while unknown. */
+/** The running ROM’s species table (romSpecies(): { engine, map, unknown } – GBA; a Gen 5 ROM’s: gen5Species), null while unknown. */
 export const romSpeciesNow = () => ROMLOC.species;
 /**
  * What else the server read from the running ROM, or null while it loads: { items, moves } (an expanded GBA engine's
@@ -90,10 +103,22 @@ export function readHere(entry, read, state = null) {
   const rom = ROMLOC.data;
   const r = readLocation(MAPS, entry, read, { rom, state, gbMaps: ROMLOC.gbMaps });
   if (!r) return null;
+  if (r.link) return { gen: r.gen, id: r.id, name: linkRoomName(r.link), link: r.link }; // (a link room: no area)
   const lang = currentLang();
   const table = locationLabel(r.gen, r.id, { maps: MAPS, ...LOC, gen4: gen4data() }, lang === 'de' ? 'de' : 'en');
   const name = placeName(r, { rom, table, lang });
   return name ? { gen: r.gen, id: r.id, name } : null;
+}
+
+/** The sign's name for a link room (shared/live/location.mjs linkRoom). */
+export function linkRoomName(room) {
+  return {
+    trade: t('loc.linkTrade', 'Trade Center'),
+    colosseum: t('loc.linkColosseum', 'Colosseum'),
+    timecapsule: t('loc.linkTimeCapsule', 'Time Capsule'),
+    cableclub: t('loc.linkCableClub', 'Cable Club'),
+    union: t('loc.linkUnion', 'Union Room'),
+  }[room] || t('loc.linkCableClub', 'Cable Club');
 }
 
 /** What the music is right now (readMusicInfo, for a MusicKeyTracker), or null – cheap, read every few frames. */
@@ -135,7 +160,7 @@ function chipFor(st, enc) {
 
 function Status({ area }) {
   const { doc, manifest } = useApp();
-  if (!area || !doc || !manifest) return null;
+  if (!area || !doc || !manifest || isTogether(manifest)) return null; // (Play together: no encounters to show)
   const slots = slotsOf(manifest);
   const st = pairState(doc, area, manifest);
   if (isNuzlocke(manifest) || slots.length < 2) {

@@ -40,8 +40,10 @@ test('a randomizer crash becomes a translated answer naming only the exception\'
   assert.ok(!body.includes('/Users/someone'));
   const io = randomizerError(bridgeFailure('java.io.FileNotFoundException: /Users/someone/Library/Caches/souldew/a/0/1/6 (No such file)'));
   assert.equal(io.vars.trace[0], 'java.io.FileNotFoundException: … (No such file)');
-  // a wrapped one (UPR's RandomizerIOException) and one without an @@ERROR line
-  assert.equal(randomizerError(bridgeFailure('com.dabomstew.pkrandom.exceptions.RandomizerIOException: java.io.FileNotFoundException: /x/a002')).vars.what, 'RandomizerIOException');
+  // a wrapped file error (UPR's RandomizerIOException): the file error, not "the game's data" (test/randoio.test.mjs) –
+  // and one without an @@ERROR line
+  const wrapped = randomizerError(bridgeFailure('com.dabomstew.pkrandom.exceptions.RandomizerIOException: java.io.FileNotFoundException: /x/a002'));
+  assert.deepEqual([wrapped.code, wrapped.vars.what], ['randoIoFailed', 'FileNotFoundException']);
   const bare = randomizerError(Object.assign(new Error('Randomizer-Fehler: Exit-Code 137'), { details: { error: null, exitCode: 137, stdout: '', stderr: '' } }));
   assert.deepEqual([bare.code, bare.vars.what], ['randoFailed', 'exit 137']);
   assert.equal(randomizerError(bridgeFailure('x', { code: 'timeout' })).code, 'randoTimeout');
@@ -214,4 +216,38 @@ test('the randomizer\'s answer never waits for its working folder to go (Windows
   const src = readFileSync(new URL('../server/lib/toolchain.mjs', import.meta.url), 'utf8');
   const bridge = src.slice(src.indexOf('export function runBridge'), src.indexOf('\n}\n', src.indexOf('export function runBridge')));
   assert.doesNotMatch(bridge, /rmSync\(/);
+});
+
+test('inspect (#78): the wizard tells a check that ran out of time or memory from a game the randomizer can\'t read', async () => {
+  const { missingToolNow } = await import('../server/lib/toolchain.mjs');
+  const failing = (e) => async () => { throw e; };
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    const timeout = await inspectRom('/g.nds', { gen: 5, run: failing(Object.assign(new Error('Randomizer error: timed out after 180 s'), { code: 'timeout' })) });
+    const memory = await inspectRom('/g.nds', { gen: 5, run: failing(Object.assign(new Error('Randomizer error: OutOfMemoryError'), { code: 'memory' })) });
+    const bad = await inspectRom('/g.nds', { gen: 5, run: failing(bridgeFailure()) });
+    for (const r of [timeout, memory, bad]) assert.equal(r.unsupported, true);
+    // (where Java or the randomizer is missing, that is what the wizard says instead – the game may be fine)
+    if (!missingToolNow()) assert.deepEqual([timeout.reason, memory.reason, bad.reason], ['timeout', 'memory', 'unreadable']);
+    assert.ok(!JSON.stringify([timeout, memory, bad]).includes('180 s'), 'the bridge\'s own words stay on the server');
+  } finally {
+    console.warn = warn;
+  }
+  const wizard = readFileSync(new URL('../web/views/soullink.mjs', import.meta.url), 'utf8');
+  // each cause its own words – "try again" where that can help, with a button for it; "can't read this copy" otherwise
+  assert.match(wizard, /inspect\.info\?\.reason === 'timeout' && !hackNoUpr \? t\('new\.checkTimeout'/);
+  assert.match(wizard, /inspect\.info\?\.reason === 'memory' && !hackNoUpr \? t\('new\.checkMemory'/);
+  assert.match(wizard, /inspect\.info\?\.reason === 'unreadable' && !hackNoUpr \? \(solo \? t\('new\.unreadableSolo'/);
+  assert.match(wizard, /onClick=\$\{\(\) => setRecheck\(\(n\) => n \+ 1\)\}>\n\s+<\$\{Icon\} name="reset" size=\$\{14\} \/>\$\{t\('new\.checkAgain', 'Check again'\)\}/);
+  assert.match(wizard, /\}, \[rom\?\.id, patchId, recheck\]\);/);
+  // "Save diagnostics" keeps the reason (it read the answer's top level before, where there's no reason – nothing was kept)
+  assert.match(wizard, /const i = r\?\.info;/);
+  assert.match(wizard, /diag\('rando', \{ type: 'inspect',[^}]*reason: i\?\.unsupported \? i\.reason \|\| null : null,/);
+  assert.doesNotMatch(wizard, /r\?\.reason === 'randoCrash'/);
+  const en = JSON.parse(readFileSync(new URL('../web/i18n/en.json', import.meta.url), 'utf8'));
+  for (const lang of ['de', 'fr', 'es', 'it']) {
+    const d = JSON.parse(readFileSync(new URL(`../web/i18n/${lang}.json`, import.meta.url), 'utf8'));
+    for (const k of ['new.checkTimeout', 'new.checkMemory', 'new.unreadable', 'new.unreadableSolo', 'new.checkAgain']) assert.ok(d[k] && en[k], `${lang}: ${k}`);
+  }
 });

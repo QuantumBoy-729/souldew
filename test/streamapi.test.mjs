@@ -148,7 +148,8 @@ test('state: players, party with HP/status/item/shiny/sprites, links, graveyard,
   const s = buildState(manifest(), docOf(), { ...lookups, base: 'http://127.0.0.1:47390', now: NOW });
   const text = JSON.stringify(s);
   for (const bad of ['SECRET', 'room-', 'DEVICE-ID', 'Private Folder', 'Spoiler-Log', 'webhook', 'secret note', 'moves', 'ANA', 'secret.key']) assert.ok(!text.includes(bad), `leaks ${bad}`);
-  assert.deepEqual(Object.keys(s), ['api', 'run', 'players', 'links', 'graveyard', 'encounters', 'feed', 'lang', 'generatedAt', 'updatedAt']);
+  assert.deepEqual(Object.keys(s), ['api', 'run', 'players', 'links', 'graveyard', 'encounters', 'feed', 'modes', 'lang', 'generatedAt', 'updatedAt']);
+  assert.equal(s.modes, null, 'no challenge modes: null');
   assert.equal(s.api, 1);
   assert.deepEqual(s.run.game, { id: 'pokemon-heartgold', name: 'Pokémon HeartGold', system: 'nds' });
   assert.equal(s.run.rules.dupes, 'line', 'the run’s own rules …');
@@ -240,6 +241,67 @@ test('events: catch, death, level-up, evolution, faint, badge, location, battles
   const d3 = structuredClone(d2);
   d3['where:p1'] = e({ gen: 4, id: 178, name: 'Route 30', at: NOW, fight: { kind: 'trainer', species: 150, level: 70 } });
   assert.deepEqual(eventsBetween(build(d2), build(d3)).map((x) => x.type), ['battle-start']);
+});
+
+test('events: a link battle every player agreed on (3.0) – who won, who lost, the wager; in the feed too', () => {
+  const build = (d) => buildState(manifest(), d, { ...lookups, now: NOW });
+  const d0 = docOf();
+  const d1 = structuredClone(d0);
+  d1['feed:lb-abc123'] = e({ at: NOW, type: 'linkBattle', slot: 'p1', winners: ['p1', 'x9'], losers: ['p2'], draw: false, battles: 1, wager: 2000, text: 'won a link battle against Ben' });
+  const ev = eventsBetween(build(d0), build(d1));
+  assert.deepEqual(ev.map((x) => x.type), ['link-battle']);
+  assert.deepEqual([ev[0].winners, ev[0].losers, ev[0].draw, ev[0].battles, ev[0].wager], [['p1'], ['p2'], false, 1, 2000]);
+  const f = build(d1).feed.find((x) => x.type === 'linkBattle');
+  assert.deepEqual([f.winners, f.wager], [['p1'], 2000]);
+  assert.ok(!('text' in f), 'no free text from the log');
+  assert.deepEqual(eventsBetween(build(d1), build(d1)), [], 'once');
+});
+
+test('challenge modes: the state’s modes (names, no seeds), tight caps, the bomb’s cost in lives, and their events', () => {
+  const modes = (o = {}) => {
+    const d = docOf();
+    d.rules = e({ dupes: 'line', levelCaps: true, tightCaps: true, lives: 6, roulette: true, bomb: true, bombBlast: 'lives', bombLives: 3, typeLottery: true, typeLotteryEach: true, randomLink: true, bossDeath: true });
+    d['party:p1'] = e(['route-29']);
+    d['party:p2'] = e(['route-29']);
+    d['pair:cherrygrove'].v.bomb = 1; // the bomb went off there: three lives
+    return Object.assign(d, o);
+  };
+  const s = buildState(manifest(), modes(), { ...lookups, typeName: (k) => ({ fire: 'Fire', water: 'Water' })[k] || null, now: NOW });
+  assert.ok(!JSON.stringify(s).includes('SEED'), 'no seeds');
+  assert.deepEqual(s.modes.on, ['lives', 'roulette', 'typeLottery', 'bossDeath', 'tightCaps', 'bomb', 'randomLink']);
+  assert.deepEqual(s.players[0].levelCap, { cap: 14, boss: { key: 'whitney', name: 'Whitney' }, base: 19, tight: 5 }, 'Tight caps: five below the game’s cap');
+  assert.deepEqual(s.run.lives, { total: 6, pool: 'shared', left: 3, used: 3 }, 'the explosion cost three lives');
+  assert.deepEqual(s.modes.lives.pools.all, { left: 3, used: 3, out: false });
+  assert.deepEqual([s.modes.roulette.area, s.modes.bomb.area, s.modes.types.types], [null, null, null], 'nothing drawn yet');
+  assert.deepEqual(s.modes.blame.players, { p1: 0, p2: 1 });
+
+  const later = buildState(manifest(), modes({
+    'draw:roulette': e({ area: 'route-29', cands: ['route-29'], seed: 'SEED-1', seq: 1, badges: 1, reason: 'full', at: NOW, by: 'p1' }),
+    'draw:bomb': e({ area: 'route-29', from: null, cands: ['route-29'], seed: 'SEED-2', seq: 1, kind: 'place', at: NOW }),
+    'draw:types': e({ types: { p1: 'fire', p2: 'water' }, pools: { p1: ['fire'], p2: ['water'] }, seed: 'SEED-3', at: NOW }),
+    'where:p2': e({ gen: 4, id: 1, name: 'Violet Gym', at: NOW, fight: { kind: 'trainer', species: 95, level: 14, boss: true } }),
+    'draw:link:cherrygrove': e({ area: 'cherrygrove', by: 'p2', diedAt: 500, victims: { p1: { area: 'route-29' } }, seed: 'SEED-4', at: NOW }),
+    'feed:bomb-blast-1': e({ at: NOW, type: 'mode', mode: 'bomb', area: 'cherrygrove', slot: 'p2' }),
+  }), { ...lookups, typeName: (k) => ({ fire: 'Fire', water: 'Water' })[k] || null, now: NOW + 1 });
+  assert.ok(!JSON.stringify(later).includes('SEED'), 'no seeds');
+  assert.deepEqual([later.modes.roulette.area, later.modes.roulette.areaName, later.modes.roulette.cands], ['route-29', 'Route 29', [{ area: 'route-29', areaName: 'Route 29' }]]);
+  assert.deepEqual(later.modes.types.names, { fire: 'Fire', water: 'Water' });
+  assert.equal(later.feed.find((f) => f.id === 'bomb-blast-1').mode, 'bomb');
+  const ev = eventsBetween(s, later);
+  const byType = (t) => ev.filter((x) => x.type === t);
+  assert.deepEqual(byType('roulette').map((x) => [x.area, x.areaName, x.respin]), [['route-29', 'Route 29', false]]);
+  assert.deepEqual(byType('bomb').map((x) => [x.kind, x.area]), [['blast', 'cherrygrove'], ['place', 'route-29']]);
+  assert.equal(byType('bomb')[0].lives, 3);
+  assert.deepEqual(byType('type-lottery')[0], { type: 'type-lottery', run: 'c0ffee02', at: NOW + 1, types: { p1: 'fire', p2: 'water' }, names: { fire: 'Fire', water: 'Water' }, each: true });
+  assert.deepEqual(byType('random-link').map((x) => [x.area, x.slot, x.victims]), [['cherrygrove', 'p2', { p1: { area: 'route-29', areaName: 'Route 29' } }]]);
+  assert.deepEqual(byType('boss-battle').map((x) => x.slot), ['p2']);
+  assert.deepEqual(eventsBetween(later, later), [], 'nothing twice');
+  // the bomb jumps: one event, no new roulette
+  const jump = buildState(manifest(), modes({
+    'draw:roulette': e({ area: 'route-29', cands: ['route-29'], seq: 1, badges: 1, at: NOW }),
+    'draw:bomb': e({ area: 'route-29', from: 'route-29', seq: 2, kind: 'jump', at: NOW + 5 }),
+  }), { ...lookups, now: NOW + 6 });
+  assert.deepEqual(eventsBetween(later, jump).filter((x) => ['bomb', 'roulette'].includes(x.type)).map((x) => [x.type, x.kind]), [['bomb', 'jump']]);
 });
 
 test('access: pages from this computer, OBS and curl may read; other sites need the token', () => {

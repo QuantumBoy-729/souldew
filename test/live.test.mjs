@@ -28,10 +28,15 @@ function memory() {
     },
   };
 }
+const hexOf = (v) => parseInt(v, 16);
 const inv = (charset) => Object.fromEntries(Object.entries(charset.table).map(([k, v]) => [v, parseInt(k, 16)]));
 
 test('entry lookup by game code / header title', () => {
   assert.equal(findEntry(TABLE, { platform: 'gba', code: 'BPRE' }).id, 'firered_us');
+  // German Emerald (Smaragd) is tracked live like the English game – its RAM is the same (3.0 acceptance, verified in the
+  // running game: team, place, cap, battle, bag, catch); French, Italian and Spanish Emerald weren't checked: no entry
+  assert.equal(findEntry(TABLE, { platform: 'gba', code: 'BPED', title: 'POKEMON EMER' }).id, 'emerald_de');
+  for (const code of ['BPEF', 'BPEI', 'BPES']) assert.equal(findEntry(TABLE, { platform: 'gba', code, title: 'POKEMON EMER' }), null, code);
   assert.equal(findEntry(TABLE, { platform: 'gb', title: 'POKEMON RED' }).id, 'red_us');
   assert.equal(findEntry(TABLE, { platform: 'nds', code: 'IPKE' }).id, 'heartgold_us');
   assert.ok(findEntry(TABLE, { platform: 'nds', code: 'IPKD' }).scanOnly, 'German HG falls back to scanning');
@@ -59,6 +64,126 @@ test('Gen 1 (Red): party from WRAM', () => {
   assert.equal(reg.addr, 0xd163);
   const hex = Array.from(m.read(reg.addr, reg.len), (b) => b.toString(16).padStart(2, '0')).join('');
   assert.equal(readLiveParty(e, regionReader([{ addr: reg.addr, hex }]), T).party[0].nickname, 'BULBA');
+});
+
+test('Gen 1 (#83): the box chosen in the PC is read too – where a catch goes with a full team', () => {
+  const e = findEntry(TABLE, { platform: 'gb', title: 'POKEMON RED' });
+  const m = memory();
+  const cs = inv(L('charset_gen1.json'));
+  m.write(0xd163, [1, 0x99, 0xff]);
+  const mon = new Uint8Array(44);
+  mon[0] = 0x99;
+  mon[2] = 18;
+  mon[0x21] = 7;
+  mon[0x23] = 23;
+  m.write(0xd16b, mon);
+  m.write(0xd2b5, [...'BULBA'].map((c) => cs[c]).concat([0x50]));
+  // an empty box: count 0, terminator
+  m.write(0xda80, [0, 0xff]);
+  assert.deepEqual(readLiveParty(e, m.read, T, {}).box, []);
+  // a Pidgey caught into it (as Red wrote it, checked live: wNumInBox 1, species 0x24, terminator)
+  const box = new Uint8Array(33);
+  box[0] = 0x24;
+  box[2] = 16;
+  box[3] = 3; // the box level
+  box[0x0c] = 0x56; box[0x0d] = 0x50; // OT ID
+  box[0x1b] = 0x7b; box[0x1c] = 0x48; // DVs
+  m.write(0xda80, [1, 0x24, 0xff]);
+  m.write(0xda96, box);
+  m.write(0xde06, [...'PIDGEY'].map((c) => cs[c]).concat([0x50]));
+  const state = {};
+  let r = readLiveParty(e, m.read, T, state);
+  if (r.torn) r = readLiveParty(e, m.read, T, state); // (a changed box counts once it reads the same twice)
+  assert.deepEqual(r.box.map((x) => [x.species, x.level, x.nickname, x.key, x.inBox]), [[16, 3, 'PIDGEY', 'g1-5650-7b48', true]]);
+  assert.equal(r.party.length, 1, 'the team is the team');
+  assert.equal(r.boxes, undefined, 'one box is not the whole PC');
+  // what doesn't read as a box (a count over 20, no terminator, a species byte that doesn't match the list) is none
+  m.write(0xda80, [1, 0x25, 0xff]);
+  assert.equal(readLiveParty(e, m.read, T, {}).box, undefined);
+  m.write(0xda80, [21]);
+  assert.equal(readLiveParty(e, m.read, T, {}).box, undefined);
+});
+
+test('Yellow: the box chosen in the PC one byte below Red/Blue\'s (pokeyellow wNumInBox 0xDA7F)', () => {
+  const e = findEntry(TABLE, { platform: 'gb', title: 'POKEMON YELLOW' });
+  const m = memory();
+  const cs = inv(L('charset_gen1.json'));
+  m.write(0xd162, [1, 0x54, 0xff]); // Pikachu
+  const mon = new Uint8Array(44);
+  mon[0] = 0x54;
+  mon[2] = 20;
+  mon[0x21] = 6;
+  mon[0x23] = 22;
+  m.write(0xd16a, mon);
+  m.write(0xd2b4, [...'PIKACHU'].map((c) => cs[c]).concat([0x50]));
+  const box = new Uint8Array(33);
+  box[0] = 0x24; // Pidgey
+  box[2] = 15;
+  box[3] = 4;
+  box[0x0c] = 0x12; box[0x0d] = 0x34;
+  box[0x1b] = 0xa1; box[0x1c] = 0xb2;
+  m.write(0xda7f, [1, 0x24, 0xff]);
+  m.write(0xda95, box);
+  m.write(0xde05, [...'PIDGEY'].map((c) => cs[c]).concat([0x50]));
+  const state = {};
+  let r = readLiveParty(e, m.read, T, state);
+  if (r.torn) r = readLiveParty(e, m.read, T, state);
+  assert.deepEqual(r.party.map((x) => x.species), [25]);
+  assert.deepEqual(r.box.map((x) => [x.species, x.level, x.nickname, x.key, x.inBox]), [[16, 4, 'PIDGEY', 'g1-1234-a1b2', true]]);
+  // (Red's place, one byte higher, is Yellow's species list – read there it isn't a box)
+  m.write(0xda7f, [0x24, 0x24, 0xff]);
+  assert.equal(readLiveParty(e, m.read, T, {}).box, undefined);
+});
+
+test('Gen 2 (#83): the box chosen in the PC from the cartridge RAM – Crystal with its caught data, Gold/Silver', () => {
+  const cs = inv(L('charset_gen2.json'));
+  const cases = [
+    [{ platform: 'gbc', title: 'PM_CRYSTAL', code: 'BYTE' }, 0xdcd7, 0xdcdf, 0xde41, 0x2d10],
+    [{ platform: 'gbc', title: 'POKEMON_GLD', code: 'AAUE' }, 0xda22, 0xda2a, 0xdb8c, 0x2d6c],
+    [{ platform: 'gbc', title: 'POKEMON_SLV', code: 'AAXE' }, 0xda22, 0xda2a, 0xdb8c, 0x2d6c],
+  ];
+  for (const [header, countAt, monsAt, nicksAt, boxAt] of cases) {
+    const e = findEntry(TABLE, header);
+    assert.equal(hexOf(e.partyCountAddr), countAt, e.id);
+    const m = memory();
+    m.write(countAt, [1, 155, 0xff]);
+    const mon = new Uint8Array(48);
+    mon[0] = 155;
+    mon[0x1f] = 6;
+    mon[0x23] = 20;
+    mon[0x25] = 22;
+    m.write(monsAt, mon);
+    m.write(nicksAt, [0x50]);
+    const sram = new Uint8Array(0x8000);
+    // a Sentret caught into the box: sBoxCount, sBoxSpecies, sBoxMons (32 bytes), sBoxMonNicknames
+    sram.set([1, 161, 0xff], boxAt);
+    const box = new Uint8Array(32);
+    box[0] = 161;
+    box[0x06] = 0xab; box[0x07] = 0xcd; // OT ID
+    box[0x15] = 0x5a; box[0x16] = 0xaa; // DVs
+    box[0x1d] = 3; box[0x1e] = 2; // caught at level 3 on Route 29 (Crystal)
+    box[0x1f] = 3;
+    sram.set(box, boxAt + 0x16);
+    sram.set([...'SENTRET'].map((c) => cs[c]).concat([0x50]), boxAt + 0x372);
+    // without the battery save: no box (as before)
+    assert.equal(readLiveParty(e, m.read, T, {}).box, undefined, e.id);
+    const state = { gbSram: sram };
+    let r = readLiveParty(e, m.read, T, state);
+    if (r.torn) r = readLiveParty(e, m.read, T, state);
+    const crystal = e.id === 'crystal_us';
+    assert.deepEqual(r.box.map((x) => [x.species, x.level, x.nickname, x.key, x.inBox, x.metLocation, x.metLevel]),
+      [[161, 3, 'SENTRET', 'g2-abcd-5aaa', true, crystal ? 2 : null, crystal ? 3 : null]], e.id);
+    // an empty box, and what isn't one (no terminator, a species that doesn't match the list)
+    sram.set([0, 0xff], boxAt);
+    assert.deepEqual(readLiveParty(e, m.read, T, { gbSram: sram }).box, [], e.id);
+    sram.set([1, 162, 0xff], boxAt);
+    assert.equal(readLiveParty(e, m.read, T, { gbSram: sram }).box, undefined, e.id);
+    sram.set([1, 161, 0x00], boxAt);
+    assert.equal(readLiveParty(e, m.read, T, { gbSram: sram }).box, undefined, e.id);
+    // a hack whose RAM moved: its cartridge RAM isn't known – no box
+    sram.set([1, 161, 0xff], boxAt);
+    assert.equal(readLiveParty({ ...e, wram: { delta: 11, moved: {} } }, m.read, T, { gbSram: sram }).box, undefined, e.id);
+  }
 });
 
 test('Gen 2 (Crystal): party with caught location', () => {
@@ -401,4 +526,83 @@ test('Gen 3: a slot the party menu is swapping (plain level/HP/stats) is torn, n
   m.write(at, [...half, ...a]);
   const r2 = readLiveParty(e, m.read, T, state);
   for (const x of r2?.party || []) assert.ok(x.species !== 16 || x.level === 5, 'Pidgey with Bulbasaur’s level');
+});
+
+// Clones: a cloning glitch leaves the same Pokémon twice in the team – one PID, every lasting detail alike. It used to
+// stop live tracking ("a misread"), so the Platinum link recordings' teams were never read. Two Pokémon now, each with
+// its own key; a misread – a swap in progress, another Pokémon's data under the same PID – still isn't taken.
+test('clones, Gen 3 (FireRed): the same Pokémon twice is two Pokémon with keys of their own – once a second read shows it too', () => {
+  const e = findEntry(TABLE, { platform: 'gba', code: 'BPRE' });
+  const A = (hp = 20) => pk3({ pid: 0x12345677, otId: 0xbeefcafe, internal: 277, nick: 'TREECKO', level: 9, hp, maxHp: 28, met: 101 });
+  const B = pk3({ pid: 0x0badf00d, otId: 0xbeefcafe, internal: 16, nick: 'Birdy', level: 4, hp: 15, maxHp: 16, met: 101 });
+  const m = memory();
+  m.write(0x02024029, [3]);
+  m.write(0x02024284, [...A(), ...A(), ...B]);
+  const state = {};
+  assert.ok(readLiveParty(e, m.read, T, state).torn, 'first sight of the same Pokémon twice: once more (a swap looks like that for a moment)');
+  const r = readLiveParty(e, m.read, T, state);
+  assert.deepEqual(r.party.map((x) => x.species), [252, 252, 16]);
+  const [k1, k2, k3] = r.party.map((x) => x.key);
+  assert.equal(k2, `${k1}~2`, 'the clone: a key of its own');
+  assert.equal(k3, 'g3-0badf00d-beefcafe');
+  assert.equal(r.party[0].pid, r.party[1].pid);
+  // the clone faints (an untracked clone or not – only its own HP), then the team is reordered: each keeps its key
+  m.write(0x02024284, [...A(20), ...A(0), ...B]);
+  assert.deepEqual(readLiveParty(e, m.read, T, state).party.map((x) => [x.key, x.hp]), [[k1, 20], [k2, 0], [k3, 15]]);
+  m.write(0x02024284, [...B, ...A(0), ...A(20)]);
+  assert.deepEqual(readLiveParty(e, m.read, T, state).party.map((x) => [x.key, x.hp]), [[k3, 15], [k2, 0], [k1, 20]], 'the fainted one stays the clone');
+  m.write(0x02024284, [...A(0), ...B, ...A(20)]);
+  assert.deepEqual(readLiveParty(e, m.read, T, state).party.map((x) => [x.key, x.hp]), [[k2, 0], [k3, 15], [k1, 20]]);
+  // one of them traded away: the other keeps its key; the team counts one less
+  m.write(0x02024029, [2]);
+  m.write(0x02024284, [...A(0), ...B]);
+  assert.deepEqual(readLiveParty(e, m.read, T, state).party.map((x) => x.key), [k2, k3]);
+});
+
+test('clones, Gen 3: a swap in the party menu (one Pokémon shown twice for a read) and another Pokémon under the same PID are still no team', () => {
+  const e = findEntry(TABLE, { platform: 'gba', code: 'BPRE' });
+  const A = pk3({ pid: 0x12345677, otId: 0xbeefcafe, internal: 277, nick: 'TREECKO', level: 9, hp: 20, maxHp: 28, met: 101 });
+  const B = pk3({ pid: 0x0badf00d, otId: 0xbeefcafe, internal: 16, nick: 'Birdy', level: 4, hp: 15, maxHp: 16, met: 101 });
+  const m = memory();
+  m.write(0x02024029, [2]);
+  m.write(0x02024284, [...A, ...B]);
+  const state = {};
+  const before = readLiveParty(e, m.read, T, state);
+  // the swap: slot 1 already holds A, slot 0 still too – for one read
+  m.write(0x02024284, [...A, ...A]);
+  assert.ok(readLiveParty(e, m.read, T, state).torn);
+  m.write(0x02024284, [...B, ...A]);
+  const after = readLiveParty(e, m.read, T, state);
+  assert.deepEqual(after.party.map((x) => x.key), [before.party[1].key, before.party[0].key], 'no clone key handed out');
+  // the same PID with another species, other met data: never two Pokémon
+  const other = pk3({ pid: 0x12345677, otId: 0xbeefcafe, internal: 16, nick: 'Birdy', level: 4, hp: 15, maxHp: 16, met: 102 });
+  m.write(0x02024284, [...A, ...other]);
+  for (let i = 0; i < 4; i++) assert.ok(readLiveParty(e, m.read, T, state).torn, `read ${i + 1}`);
+});
+
+test('clones, Gen 1 (Red): the same Pokémon twice gets two keys; two others that only share trainer ID and DVs stay as they were', () => {
+  const e = findEntry(TABLE, { platform: 'gb', title: 'POKEMON RED' });
+  const mon = (internal, hp, ot, dv) => {
+    const d = new Uint8Array(44);
+    d[0] = internal;
+    d[2] = hp;
+    d[0x0c] = ot >> 8; d[0x0d] = ot & 0xff;
+    d[0x1b] = dv >> 8; d[0x1c] = dv & 0xff;
+    d[0x21] = 7;
+    d[0x23] = 30;
+    return d;
+  };
+  const A = mon(0x99, 20, 0x1234, 0xabcd); // Bulbasaur
+  const m = memory();
+  m.write(0xd163, [2, 0x99, 0x99, 0xff]);
+  m.write(0xd16b, [...A, ...A]);
+  const state = {};
+  assert.ok(readLiveParty(e, m.read, T, state).torn);
+  const r = readLiveParty(e, m.read, T, state);
+  assert.deepEqual(r.party.map((x) => x.key), ['g1-1234-abcd', 'g1-1234-abcd~2']);
+  // Bulbasaur and a Pidgey with the same trainer ID and DVs: no clones – as before
+  const s2 = {};
+  m.write(0xd163, [2, 0x99, 0x24, 0xff]);
+  m.write(0xd16b, [...A, ...mon(0x24, 12, 0x1234, 0xabcd)]);
+  assert.deepEqual(readLiveParty(e, m.read, T, s2).party.map((x) => x.key), ['g1-1234-abcd', 'g1-1234-abcd']);
 });

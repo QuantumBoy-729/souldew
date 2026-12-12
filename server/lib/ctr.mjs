@@ -14,10 +14,12 @@ import { existsSync, mkdirSync, readdirSync, statSync, openSync, readSync, close
 import { join, extname } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash, randomBytes } from 'node:crypto';
-import { BUNDLED_TOOLS, TOOLS_DIR, DATA_DIR, DEV, APP_ROOT } from './paths.mjs';
+import { BUNDLED_TOOLS, TOOLS_DIR, DATA_DIR, DEV, APP_ROOT, stableKey } from './paths.mjs';
 import { httpError } from './fsutil.mjs';
 import { identifyCtr } from '../../shared/ctr.mjs';
 import { nextRenderer, rendererFailure, withRenderer, withArg, scaleFor } from './ctrrenderer.mjs';
+import { ctrIntegrity } from './ctrcheck.mjs';
+import { PullStream } from './wsstream.mjs';
 
 export const PLATFORM_DIR = `${process.platform}-${process.arch}`;
 // Android: the app's native library folder (SLS_NATIVE_DIR, set by NodeService) is the one place an app may run files
@@ -41,8 +43,12 @@ export function androidHostEnv({ platform = process.platform, env = process.env 
 }
 
 /** Message types of the protocol (ctrhost.c). */
-export const MSG = { HELLO: 1, VIDEO: 2, AUDIO: 3, MEM: 4, STATE: 5, LOG: 6, EVENT: 7 };
-export const CMD = { INPUT: 1, SPEED: 2, SAVE: 3, LOAD: 4, WATCH: 5, QUIT: 6, RESET: 7, FRAMESKIP: 8, WRITE: 9 };
+export const MSG = { HELLO: 1, VIDEO: 2, AUDIO: 3, MEM: 4, STATE: 5, LOG: 6, EVENT: 7, FFSOUND: 8, ROMFS: 9, ROMDATA: 10, SFX: 11 };
+export const CMD = { INPUT: 1, SPEED: 2, SAVE: 3, LOAD: 4, WATCH: 5, QUIT: 6, RESET: 7, FRAMESKIP: 8, WRITE: 9, ROMREAD: 10, MUSIC: 11, SFX: 12 };
+/** The most music streams a MUSIC command names (ctrhost.c MAX_MUSIC_RANGES). */
+export const CTR_MUSIC_MAX = 8192;
+/** The most RomFS bytes one ROMREAD may ask for (ctrhost.c ROMREAD_MAX). */
+export const CTR_ROMREAD_MAX = 1024 * 1024;
 
 /** The game's heaps – the only memory a cheat may write (the host checks the same: ctrhost.c write_ranges). */
 export const CTR_WRITE_RANGES = [[0x08000000, 0x10000000], [0x14000000, 0x1c000000], [0x30000000, 0x40000000]];
@@ -81,7 +87,9 @@ export function ctrDirs() {
 
 /**
  * The tools for this computer: { ok, host, core, vulkan, liveMemory } – or { ok: false, missing } when something is
- * missing. Vulkan on macOS: the bundled MoltenVK, else the one inside an installed Azahar.app.
+ * missing: 'host' (the player itself), 'vulkan' (Windows / Linux: the system's Vulkan loader – it comes with the
+ * graphics driver, the page tells the player to update it) or 'moltenvk' (macOS: the bundled MoltenVK, else the one
+ * inside an installed Azahar.app).
  */
 export function ctrTools({ azaharApp = null } = {}) {
   const dir = ctrDirs().find((d) => existsSync(join(d, EXE)) && existsSync(join(d, CORE)));
@@ -91,7 +99,8 @@ export function ctrTools({ azaharApp = null } = {}) {
     const own = join(dir, VULKAN);
     const fromApp = azaharApp ? join(azaharApp, 'Contents', 'Frameworks', VULKAN) : null;
     vulkan = existsSync(own) ? own : fromApp && existsSync(fromApp) ? fromApp : null;
-    if (!vulkan) return { ok: false, missing: 'vulkan', dir };
+    // (a damaged install, not the graphics driver – 'vulkan' means the system's loader is missing, ticket #72)
+    if (!vulkan) return { ok: false, missing: 'moltenvk', dir };
   } else {
     const own = join(dir, VULKAN);
     // the system's loader (Windows: with the graphics driver; Linux: libvulkan1), found by the dynamic linker – without
@@ -120,9 +129,52 @@ export function ctrEncrypted(path) {
   }
 }
 
+const fileReports = new Map(); // path|size|time → ctrFileReport (a game file doesn't change under the same stamp)
+
+/**
+ * What souldew knows about a 3DS game file before it starts it – for the start's checks and "Save diagnostics", with
+ * nothing in it that names the player (no path): { size, magic ('NCSD' | 'NCCH' | the first bytes as hex …), format,
+ * encrypted, code, titleId, kind, integrity: { state, why } (server/lib/ctrcheck.mjs) } – or { error } (the file can't
+ * be read: its code, ENOENT / EBUSY / EPERM …). Cached per file stamp; ~40 small reads the first time.
+ */
+export function ctrFileReport(path) {
+  let st;
+  try {
+    st = statSync(path);
+  } catch (e) {
+    return { error: e.code || 'stat' };
+  }
+  const stamp = `${path}|${st.size}|${st.mtimeMs}`;
+  if (fileReports.has(stamp)) return fileReports.get(stamp);
+  let fd;
+  try {
+    fd = openSync(path, 'r');
+    const readAt = (o, n) => {
+      const b = Buffer.alloc(n);
+      return new Uint8Array(b.buffer, b.byteOffset, readSync(fd, b, 0, n, o));
+    };
+    const h = readAt(0, 0x200);
+    const at = (o) => (h.length >= o + 4 ? String.fromCharCode(...h.subarray(o, o + 4)) : '');
+    const magic = at(0x100) === 'NCSD' || at(0x100) === 'NCCH' ? at(0x100) : at(0) === 'Z3DS' || at(0) === '3DSX' ? at(0) : h.length >= 4 && h[0] === 0x20 && h[1] === 0x20 && !h[2] && !h[3] ? 'CIA' : Buffer.from(h.subarray(0, 4)).toString('hex');
+    const info = identifyCtr(readAt, extname(path).slice(1));
+    const integrity = info && !info.encrypted && /^(cci|cxi)$/.test(info.format) ? ctrIntegrity(readAt, st.size, sha256) : { state: 'unchecked', why: info ? (info.encrypted ? 'encrypted' : info.format) : 'format' };
+    const report = { size: st.size, magic, format: info?.format || null, encrypted: info ? !!info.encrypted : null, code: info?.code || null, titleId: info?.titleId || null, kind: info?.kind || null, integrity };
+    if (fileReports.size > 50) fileReports.delete(fileReports.keys().next().value);
+    fileReports.set(stamp, report);
+    return report;
+  } catch (e) {
+    // (not remembered: a file a scanner holds for a moment reads fine on the next start)
+    return { size: st.size, error: e.code || 'read' };
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+const sha256 = (b) => createHash('sha256').update(b).digest('hex');
+
 /** A save folder per game / run slot: the 3DS's SD card and system memory of that playthrough. */
 export function saveDirFor(key) {
-  const h = createHash('sha1').update(String(key)).digest('hex').slice(0, 16);
+  // (stableKey: a library game's key holds its path – the same folder after the data folder moved)
+  const h = createHash('sha1').update(String(stableKey(key))).digest('hex').slice(0, 16);
   return join(DATA_DIR, DEV ? 'runs/.ctr' : 'ctr', 'saves', h);
 }
 
@@ -187,10 +239,15 @@ export function command(type, payload = Buffer.alloc(0)) {
 export function checkCommands(body) {
   const { messages, rest } = splitMessages(body);
   if (rest.length || !messages.length) throw httpError(400, 'Invalid command', 'badCommand');
-  const limits = { [CMD.INPUT]: 32, [CMD.SPEED]: 4, [CMD.SAVE]: 0, [CMD.LOAD]: 256 * 1024 * 1024, [CMD.WATCH]: 4 + 16 * 8, [CMD.QUIT]: 0, [CMD.RESET]: 0, [CMD.FRAMESKIP]: 4, [CMD.WRITE]: 12 + 2 * CTR_WRITE_MAX };
+  const limits = { [CMD.INPUT]: 32, [CMD.SPEED]: 4, [CMD.SAVE]: 0, [CMD.LOAD]: 256 * 1024 * 1024, [CMD.WATCH]: 4 + 16 * 8, [CMD.QUIT]: 0, [CMD.RESET]: 0, [CMD.FRAMESKIP]: 4, [CMD.WRITE]: 12 + 2 * CTR_WRITE_MAX, [CMD.ROMREAD]: 20, [CMD.MUSIC]: 8 + 16 * CTR_MUSIC_MAX, [CMD.SFX]: 4 };
   for (const m of messages) {
     if (!(m.type in limits) || m.payload.length > limits[m.type]) throw httpError(400, 'Invalid command', 'badCommand');
     if (m.type === CMD.WRITE && !ctrWriteOk(m.payload)) throw httpError(400, 'Invalid command', 'badCommand');
+    // (a RomFS read for the music from the ROM: id, tag, offset, length – the host reads only the game's own RomFS)
+    if (m.type === CMD.ROMREAD && (m.payload.length !== 20 || m.payload.readUInt32LE(16) > CTR_ROMREAD_MAX)) throw httpError(400, 'Invalid command', 'badCommand');
+    // (sound effects in fast-forward: where the music streams are – tag, count, count × [start, end) – and on / off)
+    if (m.type === CMD.MUSIC && (m.payload.length < 8 || m.payload.length !== 8 + 16 * m.payload.readUInt32LE(4))) throw httpError(400, 'Invalid command', 'badCommand');
+    if (m.type === CMD.SFX && m.payload.length !== 4) throw httpError(400, 'Invalid command', 'badCommand');
   }
   return body;
 }
@@ -307,7 +364,9 @@ export class CtrSessions {
 
   status() {
     const s = this.current;
-    return s ? { id: s.id, running: !s.exit, exit: s.exit, exitText: exitText(s.exit), events: s.events.slice(-5), gpu: s.gpu || null, ...(s.renderer ? { renderer: s.renderer, scale: s.scale || 1, fellBack: s.fellBack || [] } : {}) } : null;
+    return s ? { id: s.id, running: !s.exit, exit: s.exit, exitText: exitText(s.exit), events: s.events.slice(-5), gpu: s.gpu || null, ...(s.renderer ? { renderer: s.renderer, scale: s.scale || 1, fellBack: s.fellBack || [] } : {}), ...(s.file ? { file: s.file } : {}),
+      // the page's streams so far: how each ended (ticket #77 – "Save diagnostics" shows why a picture stopped coming)
+      streams: { opened: s.streamsOpened || 0, attached: s.stream ? streamKind(s.stream) : null, ended: (s.streamLog || []).slice(-8) } } : null;
   }
 
   /** For "Save diagnostics": the running session (with the end of its stderr) and how the last failed one ended. */
@@ -336,6 +395,7 @@ export class CtrSessions {
       error: error?.message ? redactHome(error.message).slice(0, 1000) : null,
       gpu: s.gpu || null,
       ...(s.renderer ? { renderer: s.renderer, scale: s.scale || 1 } : {}),
+      ...(s.file ? { file: s.file } : {}),
       ...(retry ? { retriedWith: retry } : {}),
       startedAt: s.startedAt,
       secondsRun: Math.round((Date.now() - s.startedAt) / 1000),
@@ -352,14 +412,15 @@ export class CtrSessions {
    * Start the game `rom` (a path) with the save folder of `key`; ends a session that still runs. `renderer`: how the
    * host draws (server/lib/ctrrenderer.mjs); `auto`: a crash in the first seconds steps down to the next safer one.
    */
-  start({ rom, key, tools, scale = 1, renderer = 'vulkan', auto = false }) {
+  start({ rom, key, tools, scale = 1, renderer = 'vulkan', auto = false, file = null }) {
     this.stop();
     const save = saveDirFor(key);
     const system = join(save, 'system');
     mkdirSync(system, { recursive: true });
     const sc = scaleFor(scale, renderer);
     const args = ['--core', tools.core, '--vulkan', tools.vulkan, '--rom', rom, '--system', system, '--save', save, '--scale', String(sc), '--renderer', renderer];
-    return this.launch(tools.host, args, save, { renderer, scale: sc, auto: !!auto, fellBack: [] });
+    // (file: what ctrFileReport found about the game file – size, header, integrity – for "Save diagnostics")
+    return this.launch(tools.host, args, save, { renderer, scale: sc, auto: !!auto, fellBack: [], file });
   }
 
   /**
@@ -381,7 +442,18 @@ export class CtrSessions {
   /** Spawn the session's host (again, after relaunch: the page's stream goes on). */
   run(s) {
     const env = this.hostEnv?.() ?? androidHostEnv();
-    const child = this.spawn(s.exe, s.args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, ...(env ? { env } : {}) });
+    let child;
+    try {
+      child = this.spawn(s.exe, s.args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, ...(env ? { env } : {}) });
+    } catch (e) {
+      // (Windows: a file that isn't a program fails right here, not with an 'error' event – the session just ends)
+      Object.assign(s, { child: null, exit: { error: e.message }, held: false, events: [], heldErrors: [], startedAt: Date.now() });
+      this.ended(s, s.exit);
+      s.closed = true;
+      clearTimeout(s.orphan);
+      s.stream?.end();
+      return;
+    }
     Object.assign(s, { child, exit: null, recorded: false, held: false, events: [], heldErrors: [], startedAt: Date.now() });
     // the host may still step down (3DS, "auto"): its error event waits until it is clear the session doesn't go on
     // with another renderer – the page would show "the game has stopped" for a game that is about to run
@@ -476,7 +548,7 @@ export class CtrSessions {
     s.scale = 1;
     s.args = withArg(withRenderer(s.args, next), '--scale', 1);
     this.run(s);
-    for (const b of Object.values(s.lastCmds)) s.child.stdin.write(b);
+    for (const b of Object.values(s.lastCmds)) s.child?.stdin.write(b);
     return true;
   }
 
@@ -490,7 +562,7 @@ export class CtrSessions {
   /** Let the host write again (the page caught up, or another page / none reads now). */
   release(s) {
     s.held = false;
-    s.child.stdout.resume();
+    s.child?.stdout.resume();
   }
 
   /** Remember the host's events (loaded, title, errors) for the status. `data`: one whole EVENT message. Returns it. */
@@ -516,21 +588,48 @@ export class CtrSessions {
     return s;
   }
 
-  /** The page's stream of host messages (only one: a new one replaces the old). */
-  attach(id, res) {
+  /** The game file a session runs (its --rom). */
+  romOf(id) {
     const s = this.get(id);
+    const i = s.args.indexOf('--rom');
+    return i >= 0 ? s.args[i + 1] : null;
+  }
+
+  /**
+   * The page's stream of host messages as an HTTP response (the players of 3.0.0 and the fallback when a WebSocket
+   * can't be opened) – an endless response body, which antivirus with HTTP scanning buffers to disk (#38).
+   */
+  attach(id, res) {
+    this.get(id);
     res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
     res.on('error', () => {}); // the page went away mid-write – 'close' handles it
+    this.attachStream(id, res);
+  }
+
+  /**
+   * The page's stream of host messages (only one: a new one replaces the old): an HTTP response or the player's
+   * WebSocket (server/lib/wsstream.mjs) – anything with write (false: full, then 'drain'), end and 'close'.
+   */
+  attachStream(id, res) {
+    const s = this.get(id);
     s.stream?.end();
     clearTimeout(s.orphan);
     s.stream = res;
+    s.streamsOpened = (s.streamsOpened || 0) + 1;
+    const opened = Date.now();
     // the old stream may have held the host back (its 'drain' never comes once it is ended)
     this.release(s);
     for (const b of s.buffered) res.write(b);
     s.buffered = [];
     s.bufferedBytes = 0;
     if (s.closed) res.end();
-    res.on('close', () => {
+    let failed = null;
+    res.on('error', (e) => { failed ||= String(e?.code || e?.message || e).slice(0, 120); });
+    res.on('close', (info) => {
+      // how it ended, kept for "Save diagnostics" (a WebSocket says who closed it, its code and reason)
+      const end = info && typeof info === 'object' && info.kind ? info : { kind: streamKind(res), ms: Date.now() - opened, by: res.writableEnded ? 'server' : 'page', error: failed };
+      (s.streamLog ||= []).push({ at: new Date().toISOString(), running: !s.exit, ...end });
+      if (s.streamLog.length > 20) s.streamLog.shift();
       if (s.stream !== res) return;
       s.stream = null;
       this.release(s);
@@ -541,6 +640,21 @@ export class CtrSessions {
       }, 5000);
       s.orphan.unref?.();
     });
+  }
+
+  /**
+   * The pull fallback (server/lib/wsstream.mjs PullStream): one request of the page that reads the host this way –
+   * `token` names its stream (a new token: a new stream, which replaces the one before, as a new WebSocket does).
+   */
+  pull(id, token, res) {
+    const s = this.get(id);
+    if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{6,40}$/.test(token)) throw httpError(400, 'bad stream', 'badRequest');
+    let sink = s.stream instanceof PullStream && s.stream.token === token ? s.stream : null;
+    if (!sink) {
+      sink = new PullStream(token);
+      this.attachStream(id, sink);
+    }
+    sink.serve(res);
   }
 
   send(id, body) {
@@ -570,7 +684,7 @@ export class CtrSessions {
     // (a host held back by a page that no longer reads couldn't see the QUIT – let it write)
     this.release(s);
     s.stream?.end();
-    if (s.exit) return;
+    if (s.exit || !s.child) return;
     const kill = setTimeout(() => s.child.kill('SIGKILL'), 3000);
     kill.unref?.();
     s.child.once('exit', () => clearTimeout(kill));
@@ -578,6 +692,8 @@ export class CtrSessions {
 }
 
 const writable = (res) => !!res && !res.destroyed && !res.writableEnded;
+/** What carries the page's stream: 'ws' (wsstream.mjs), 'pull' (its fallback) or 'http' (the 3.0.0 response). */
+const streamKind = (res) => (res instanceof PullStream ? 'pull' : typeof res?.info === 'function' ? 'ws' : 'http');
 
 /** The installed tools folder's contents (for the status / diagnostics). */
 export function ctrInventory() {

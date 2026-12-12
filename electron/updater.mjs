@@ -1,16 +1,18 @@
 // Update check and install for the desktop app (main process). Checks the feed at start and every few
-// hours, pushes its state to the window ('update' channel) and does the download / install on request.
+// hours – unless Settings › About "Check for updates automatically" is off (config.json updateCheck: false; then only
+// "Check for updates" asks) – pushes its state to the window ('update' channel) and does the download / install on request.
 // The platform work itself is in update-core.mjs: macOS swaps the .app bundle, Windows runs the NSIS installer,
 // Linux replaces the AppImage file.
 import { app, ipcMain, shell } from 'electron';
 import { readFileSync, existsSync, mkdirSync, rmSync, renameSync, copyFileSync, writeFileSync } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { feedUrlFrom, updateAction, actionFor, assetFor, dmgAssetName, winAssetName, linuxAssetName } from '../shared/update.mjs';
+import { feedUrlFrom, feedUrlsFrom, updateAction, actionFor, assetFor, dmgAssetName, winAssetName, linuxAssetName } from '../shared/update.mjs';
 import {
-  feedKeyPolicy, fetchFeed, downloadFile, verifyFile, bundleFromExe, canReplace, cleanupStaging, stageFromDmg, swapBundle,
+  feedKeyPolicy, fetchFirstFeed, downloadFile, verifyFile, bundleFromExe, canReplace, cleanupStaging, stageFromDmg, swapBundle,
   nsisInstallDir, launchInstaller, windowsInstallPlan, cleanupWorkDir,
   appImageFromEnv, appImageStagedPath, canReplaceAppImage, makeExecutable, swapAppImage, cleanupAppImageStaging, appImageRelaunch,
+  scheduleUpdateChecks,
 } from './update-core.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -30,13 +32,14 @@ function readUpdatesConfig() {
 }
 
 /** File name of this platform's download (the feed names it; older feeds only have the DMG's URL). */
-const assetName = (u) => basename(u.asset?.name || '') || (WIN ? winAssetName(u.version, process.arch) : LINUX ? linuxAssetName(u.version, process.arch) : dmgAssetName(u.version));
+const assetName = (u) => basename(u.asset?.name || '') || (WIN ? winAssetName(u.version, process.arch) : LINUX ? linuxAssetName(u.version, process.arch) : dmgAssetName(u.version, process.arch));
 
 /**
- * @param {{ send: Function, trusted: (e: Electron.IpcMainInvokeEvent) => boolean }} opts
+ * @param {{ send: Function, trusted: (e: Electron.IpcMainInvokeEvent) => boolean, autoCheck?: () => boolean }} opts
  *   `trusted` decides per IPC call whether the sender is the app's main frame on the app origin.
+ *   `autoCheck` is asked before every automatic check (the setting in config.json); a manual check always runs.
  */
-export function setupUpdater({ send, trusted = () => false }) {
+export function setupUpdater({ send, trusted = () => false, autoCheck = () => true }) {
   const current = app.getVersion();
   const cfg = readUpdatesConfig();
   // SLS_UPDATE_FEED overrides the feed for testing – only while developing (`npm run app`): an installed app
@@ -59,7 +62,8 @@ export function setupUpdater({ send, trusted = () => false }) {
       ? 'update: no updates.publicKey in package.json – this build cannot verify updates and will not install any (run `npm run release -- --init-key`)'
       : 'update: no updates.publicKey in package.json – the update feed is NOT signature-checked (development only; run `npm run release -- --init-key`)');
   }
-  const pageFor = (u) => u.page || (repo ? `https://github.com/${repo}/releases/tag/v${u.version}` : u.url);
+  // (last resort: this platform's own download – on an Intel Mac never the top-level arm64 DMG)
+  const pageFor = (u, asset) => u.page || (repo ? `https://github.com/${repo}/releases/tag/v${u.version}` : (asset || u).url);
   const target = { platform: process.platform, arch: process.arch };
 
   let state = {
@@ -123,17 +127,26 @@ export function setupUpdater({ send, trusted = () => false }) {
     cleanupWorkDir(workDir);
   }
 
+  // The addresses of one check: souldew's server first (counts the check, see shared/update.mjs feedUrlsFrom), GitHub as
+  // the fallback. A development feed (SLS_UPDATE_FEED) is used alone and never counted.
+  let checks = 0;
+  const feedUrlsFor = () => {
+    const start = checks++ === 0;
+    if (!app.isPackaged) return [feedUrl];
+    return feedUrlsFrom(cfg, { version: current, platform: process.platform, arch: process.arch, start });
+  };
+
   async function check({ manual = false } = {}) {
     if (!feedUrl || BUSY.includes(state.phase) || state.phase === 'checking') return state;
     const prev = state.phase;
     set({ phase: 'checking', checkError: null });
     try {
-      const feed = await fetchFeed(feedUrl, { allowLocal, publicKey, requireSignature });
+      const feed = await fetchFirstFeed(feedUrlsFor(), { allowLocal, publicKey, requireSignature });
       // A release without a download for this platform (e.g. macOS only) is no update here.
       const action = actionFor(feed, current, target); // (minVersion never sends Windows to the manual route)
       if (action === 'none') return set({ phase: 'uptodate', update: null, checkedAt: Date.now() });
       const asset = assetFor(feed, target.platform, target.arch);
-      return set({ phase: 'available', update: { ...feed, action, asset, page: pageFor(feed) }, error: null, errorCode: null, checkedAt: Date.now() });
+      return set({ phase: 'available', update: { ...feed, action, asset, page: pageFor(feed, asset) }, error: null, errorCode: null, checkedAt: Date.now() });
     } catch (e) {
       if (!manual || e.code === 'BAD_SIGNATURE' || e.code === 'NO_KEY') console.warn('update check failed:', e.code || '', e.message);
       // A refused signature is shown in the sidebar too (UpdateBanner); nothing of that feed is used.
@@ -325,9 +338,6 @@ export function setupUpdater({ send, trusted = () => false }) {
     return shell.openPath(download);
   });
 
-  if (feedUrl) {
-    setTimeout(() => check(), FIRST_CHECK);
-    setInterval(() => check(), CHECK_EVERY);
-  }
+  if (feedUrl) scheduleUpdateChecks({ check: () => check(), enabled: autoCheck, first: FIRST_CHECK, every: CHECK_EVERY });
   return { check };
 }

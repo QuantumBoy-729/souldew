@@ -174,6 +174,27 @@ export async function fetchFeed(url, { timeoutMs = 15000, allowLocal = false, fe
 }
 
 /**
+ * fetchFeed over several addresses in order (shared/update.mjs feedUrlsFrom): the first feed that downloads and verifies
+ * wins. Every address but the last gets a short timeout, so an unreachable counting server costs a few seconds, not a
+ * failed check. When all fail, the last address's error is reported (GitHub's – the one Settings has always shown).
+ */
+export async function fetchFirstFeed(urls, opts = {}) {
+  const list = (urls || []).filter(Boolean);
+  if (!list.length) throw fail('HTTP', 'No update address');
+  let last = null;
+  for (let i = 0; i < list.length; i++) {
+    const lastOne = i === list.length - 1;
+    try {
+      return await fetchFeed(list[i], lastOne ? opts : { ...opts, timeoutMs: Math.min(opts.timeoutMs || 15000, 6000) });
+    } catch (e) {
+      if (e?.code === 'NO_KEY') throw e; // nothing can be verified – no other address changes that
+      last = e;
+    }
+  }
+  throw last;
+}
+
+/**
  * Streams the download (DMG / installer) to `dest` while hashing it, with progress callbacks, a timeout for the first byte and
  * an idle timeout between chunks. The file only appears at `dest` after size and sha256 matched.
  */
@@ -501,3 +522,31 @@ export function cleanupAppImageStaging(appImage, { rm = rmSync } = {}) {
  * --user-data-dir) – the old mount and the binary inside it go away with this process.
  */
 export const appImageRelaunch = (appImage, argv = process.argv) => ({ execPath: appImage, args: argv.slice(1) });
+
+// ---- automatic checks ------------------------------------------------------------------------------------------
+/** Settings › About "Check for updates automatically" (config.json updateCheck): on unless switched off. */
+export const autoCheckOn = (config) => config?.updateCheck !== false;
+
+/**
+ * The automatic update checks: once `first` ms after the start, then every `every` ms. `enabled()` is asked before
+ * each one (the setting is read from config.json every time, so switching it takes effect without a restart); when it
+ * says no, nothing goes out. "Check for updates" in Settings calls the check directly and is not affected.
+ * Returns stop() (the tests; the app keeps them for its lifetime).
+ */
+export function scheduleUpdateChecks({ check, enabled = () => true, first, every, timers = globalThis }) {
+  const run = () => {
+    let on = false;
+    try {
+      on = enabled();
+    } catch {
+      on = false; // the setting can't be read: better no request than one the player switched off
+    }
+    if (on) check();
+  };
+  const t = timers.setTimeout(run, first);
+  const i = timers.setInterval(run, every);
+  return () => {
+    timers.clearTimeout(t);
+    timers.clearInterval(i);
+  };
+}

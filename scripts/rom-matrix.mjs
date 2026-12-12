@@ -25,8 +25,18 @@
 //   --states      keep each game's save state after its plan (<out>/shots/<key>.state)
 //   --battery     keep each game's battery save after its plan (<out>/shots/<key>.sav – never commit it)
 //   --native      play in the fast player (playernative.html – the native host, tools/native) instead of player.html
+//   --engine      the fast player on the souldew engine (Settings › "souldew engine (beta)": the link host plays the
+//                 game) – implies --native; each result says which player ran it ("player")
 //   --plan <json> play this plan file instead of the game's own (with --only: a probe for one game)
 //   --saves <dir> where saves for the plans that start from one are, too: <patch or ROM name>.sav or <hack id>.sav
+//   --cheats      the play screen's cheats instead of the whole plan: the plan up to its first team (its first check of
+//                 a party), then every cheat of shared/live/cheats.mjs with every amount, each checked through a read
+//                 of its own (page.mjs `cheats` step; the results under "cheats" in live.json – which games get onto
+//                 the checked lists in cheats.mjs). `--cheat-steps <json>`: steps to run after it (open the bag …);
+//                 `--cheats-at <check>`: after that check of the plan instead (one out of battle: afterbattle …);
+//                 `--cheats-busy` (Gen 3): first a cheat with the start menu open – refused ('busy'), nothing written.
+//                 In the fast player (--native) each write is confirmed by the host and read back after e.fresh(), as
+//                 the play screen does ("fast" in the result)
 // Zipped ROMs are unpacked one at a time when they are needed and deleted again right after (a DS ROM is up to 512 MB);
 // the same ROM found twice (the same CRC32) is checked once.
 // A plan with "save": true starts from a save instead of a new game: <name>.sav next to the patch (or the ROM) of the
@@ -51,7 +61,7 @@ const opt = (n, d = null) => {
 };
 // ROM folders (or single files): every argument that is neither an option nor an option's value (any order – `npm run
 // matrix -- <dir>` puts them after --live)
-const VALUED = new Set(['--only', '--out', '--tools', '--attempts', '--plan', '--saves']);
+const VALUED = new Set(['--only', '--out', '--tools', '--attempts', '--plan', '--saves', '--cheat-steps', '--cheats-at']);
 const sources = [];
 for (let i = 0; i < args.length; i++) {
   if (VALUED.has(args[i])) i++;
@@ -70,12 +80,13 @@ process.env.SLS_DATA_DIR = join(out, 'data'); // server modules read it when the
 const only = (opt('only') || '').toLowerCase();
 
 const imp = (p) => import(pathToFileURL(join(root, p)).href);
-const { identifyRom, matchCatalog } = await imp('shared/romid.mjs');
+const { identifyRom, matchCatalog, matchHackHeader } = await imp('shared/romid.mjs');
 const { crc32Hex } = await imp('shared/checksum.mjs');
 const { applyPatch, detectPatchFormat, describePatch } = await imp('shared/patchers.mjs');
 const { findEntry } = await imp('shared/live/parse.mjs');
 const { romData } = await imp('server/lib/romloc.mjs');
-const { romFeatures } = await imp('shared/live/features.mjs');
+const { romFeatures, featureConfidence, romEntry } = await imp('shared/live/features.mjs');
+const verified = JSON.parse(readFileSync(join(root, 'shared', 'data', 'verified.json'), 'utf8'));
 const { retailSingle } = await imp('shared/typechart.mjs');
 const { gymCapsFamily, vanillaCapFor, VANILLA_CAPS } = await imp('shared/routes.mjs');
 const { listZip, readZipEntry } = await imp('server/lib/zip.mjs');
@@ -162,8 +173,10 @@ function identify(r) {
   const crc = crc32Hex(bytes);
   const m = id ? matchCatalog({ ...id, crc }, catalog) : null;
   // a ROM that was patched before (Too Many Types from a download site): a known version of a hack by its CRC32
-  const hack = r.hack || catalog.hacks.find((h) => (h.romCrc32 || []).includes(crc))?.id || null;
-  return Object.assign(r, { system: id?.system || null, code: id?.code || '', title: id?.title || '', crc, gameId: m?.game?.id || null, exactMatch: !!m?.exact, generation: m?.game?.generation || null, hack });
+  // (or by its header: a hack with a game code of its own – Boundless Black 2's IMWE – or a title of its own)
+  const hack = r.hack || catalog.hacks.find((h) => (h.romCrc32 || []).includes(crc))?.id || (id ? matchHackHeader(id, catalog)?.id : null) || null;
+  const base = !m && hack ? catalog.games.find((g) => g.id === catalog.hacks.find((h) => h.id === hack)?.baseGameId) : null;
+  return Object.assign(r, { system: id?.system || null, code: id?.code || '', title: id?.title || '', crc, gameId: m?.game?.id || base?.id || null, exactMatch: !!m?.exact, generation: m?.game?.generation || base?.generation || null, hack });
 }
 for (const r of roms) {
   identify(r);
@@ -289,9 +302,12 @@ for (const r of targets) {
   materialize(r);
   const bytes = new Uint8Array(readFileSync(r.file));
   release(r);
-  const header = { platform: r.system === 'gbc' ? 'gbc' : r.system, code: r.code, title: r.title };
-  const entry = r.system ? findEntry(addresses, header) : null;
   const d = romData(bytes, SHARED);
+  // (a Game Boy cart's region, global checksum and catalog language too – parse.mjs findGbEntry; the live entry as the
+  // play view takes it from the ROM's data: features.mjs romEntry)
+  const gbh = d.header && 'region' in d.header ? { region: d.header.region, checksum: d.header.checksum, ...(d.header.lang ? { lang: d.header.lang } : {}) } : {};
+  const header = { platform: r.system === 'gbc' ? 'gbc' : r.system, code: r.code, title: r.title, ...gbh };
+  const entry = r.system ? (/^gbc?$/.test(r.system) ? romEntry(d, addresses).entry : findEntry(addresses, header)) : null;
   r.header = header;
   r.entry = entry?.id || null;
   r.vanilla = d.vanilla;
@@ -309,6 +325,9 @@ for (const r of targets) {
   r.caps = hgss ? { source: 'curated', list: Object.values(VANILLA_CAPS) } : fam ? { source: 'curated', list: Array.from({ length: 9 }, (_, n) => vanillaCapFor(fam, n)?.cap ?? null) }
     : d.caps ? { source: 'rom', list: [...d.caps.caps, d.caps.final?.cap ?? null], leaders: d.caps.leaders, final: d.caps.final, badgeFlags: d.caps.badgeFlags } : { source: null, why: d.capsWhy };
   r.features = romFeatures(d, addresses, { curatedCaps: hgss || !!fam });
+  // how sure: checked in this game (shared/data/verified.json) or recognised, not checked yet (features.mjs featureConfidence)
+  const hackId = typeof r.hack === 'string' ? r.hack : r.hack?.id || null;
+  r.confidence = Object.fromEntries(Object.entries(featureConfidence(d, addresses, { curatedCaps: hgss || !!fam, verified, hackId })).map(([k, v]) => [k, v.level + (v.why ? `:${v.why}` : '')]));
   // what the app does with it, read from the file alone
   r.static = {
     live: !entry ? 'none' : r.species?.engine === 'expanded' ? (d.species?.map ? 'reads (expanded engine)' : 'hack-unsupported') : 'reads',
@@ -331,8 +350,9 @@ async function runLive(list) {
     return near.find((f) => f && existsSync(f)) || null;
   };
   const override = opt('plan') ? JSON.parse(readFileSync(resolve(opt('plan')), 'utf8')) : null;
+  const cheatSteps = opt('cheat-steps') ? JSON.parse(readFileSync(resolve(opt('cheat-steps')), 'utf8')) : [];
   const jobs = list.map((r) => {
-    const plan = override || planFor(r);
+    const plan = flag('cheats') ? cheatPlan(override || planFor(r), cheatSteps, opt('cheats-at'), flag('cheats-busy')) : override || planFor(r);
     if (plan?.save && !saveFor(r)) {
       r.liveResult = { skipped: `the plan starts from a save: put one next to the ${r.patch ? 'patch' : 'ROM'} (${basename(r.patch || r.name, extname(r.patch || r.name))}.sav)` };
       return null;
@@ -343,7 +363,7 @@ async function runLive(list) {
   if (!jobs.length) return;
   const dataDir = join(out, 'data');
   mkdirSync(dataDir, { recursive: true });
-  writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ onboarded: true, lang: 'en', playerName: 'Matrix', libraryFolders: [...sources.map((p) => (statSync(p).isDirectory() ? p : dirname(p))), work] }));
+  writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ onboarded: true, lang: 'en', playerName: 'Matrix', libraryFolders: [...sources.map((p) => (statSync(p).isDirectory() ? p : dirname(p))), work], nativeEngine: flag('engine') }));
   const electron = (await import('electron')).default;
   log(`live: ${jobs.length} game(s) in souldew's emulator …`);
   const all = [];
@@ -354,7 +374,7 @@ async function runLive(list) {
     rmSync(resultFile, { force: true });
     materialize(r); // (one big ROM on disk at a time: unpacked or patched for its run, deleted after it)
     const job = {
-      dataDir, outDir: join(out, 'shots'), resultFile, show: flag('show'), native: flag('native'), battery: flag('battery'), saveStates: flag('states'), timeoutMs: 60 * 60000,
+      dataDir, outDir: join(out, 'shots'), resultFile, show: flag('show'), native: flag('native') || flag('engine'), battery: flag('battery'), saveStates: flag('states'), timeoutMs: 60 * 60000,
       targets: [{ key, file: r.file, system: r.system, core: plan.core || '', ...(plan.save ? { save: saveFor(r) } : {}), plan: { ...plan, header: r.header, gameId: r.gameId || r.base?.gameId || null } }],
     };
     writeFileSync(join(out, 'job.json'), JSON.stringify(job));
@@ -387,6 +407,18 @@ async function runLive(list) {
     log(`    party ${mark(L.party)} items ${mark(L.items)} place ${mark(L.place)} battle ${mark(L.battle)} catch ${mark(L.catch)} types ${mark(L.types)} cap ${mark(L.cap)}${L.error ? ` – ${L.error}` : ''}`);
   }
   writeFileSync(join(out, 'live.json'), JSON.stringify(all, null, 1));
+}
+
+/**
+ * --cheats: the plan up to its first check whose expectation is a team (its starter – or, from a save, the team it
+ * loads), then the cheats step and `extra` steps; the rest of the plan is left out. null: no such check.
+ */
+function cheatPlan(plan, extra = [], name = null, busy = false) {
+  if (!plan) return null;
+  const at = plan.steps.findIndex((s) => s.do === 'check' && (name ? s.name === name : plan.expect?.[s.name]?.party));
+  if (at < 0) return null;
+  const exp = plan.expect?.[plan.steps[at].name];
+  return { ...plan, steps: [...plan.steps.slice(0, at + 1), { do: 'cheats', ...(busy ? { busy: true } : {}) }, ...extra], expect: exp ? { [plan.steps[at].name]: exp } : {} };
 }
 
 /** Checks the plan's expectations against what the live readers saw. */
@@ -466,6 +498,13 @@ function judge(r, plan, x) {
       verdict.notes.push(`${c.name}: battle ${b?.enemy ? `${b.kind} ${b.enemy.name} Lv${b.enemy.level} ${b.enemy.hp}/${b.enemy.maxHp}` : 'none'}`);
     }
   }
+  // --cheats: every cheat with every amount, as the page's step checked it
+  const ch = (x.log || []).find((l) => l.do === 'cheats')?.result;
+  if (ch) {
+    verdict.cheats = ch;
+    const ids = Object.entries(ch.cheats).filter(([, v]) => !v.skipped);
+    verdict.notes.push(`cheats (${ch.layout}${ch.checked ? ', checked' : ''}${ch.fast ? ', fast player' : ''}): ${ids.map(([id, v]) => `${id} ${v.ok ? 'ok' : 'FAILED'}`).join(', ') || 'none'}${ch.busy ? `; busy ${ch.busy.ok ? 'ok' : 'FAILED'}` : ''}`);
+  }
   return verdict;
 }
 
@@ -477,7 +516,7 @@ const rows = targets.map((r) => {
   const L = r.liveResult || {};
   return {
     rom: r.name, kind: r.kind, patch: r.patch || null, game: r.gameId || r.base?.gameId || null, system: r.system, code: r.code, crc: r.crc, vanilla: r.vanilla,
-    entry: r.entry, places: r.places, species: r.species, static: r.static, types: r.types, caps: r.caps, features: r.features, live: L,
+    entry: r.entry, places: r.places, species: r.species, static: r.static, types: r.types, caps: r.caps, features: r.features, confidence: r.confidence, live: L,
   };
 });
 writeFileSync(join(out, 'matrix.json'), JSON.stringify({ at: new Date().toISOString(), sources, notes, patches: patches.map(({ name, format, hack, result }) => ({ name, format, hack, result })), rows }, null, 1));

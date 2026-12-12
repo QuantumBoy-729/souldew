@@ -55,14 +55,75 @@ export async function seal(key, obj) {
 
 // Partner screen (mini view of the partner's game) – timings and size limits.
 const SCREEN = {
-  tick: 1500, // sender: one step (and one still picture on the image path) every 1.5 s
+  tick: 1500, // sender: one step (who watches, video or pictures) every 1.5 s
   wantEvery: 10000, // viewer: "I'm watching" heartbeat
   wantTtl: 25000, // sender: stop when no heartbeat came for this long
+  // Still pictures (the relay path, only for the watchers without video): one as soon as the last has gone out, as
+  // often as the upload budget allows – 0.5–2 s apart – a 4:3 width of 192–320 px, size and quality following what
+  // the pictures cost. Until 3.1 every watcher got one 192-px picture every 1.5 s as soon as one of them had no direct
+  // link: a 3DS partner (ticket T93) was a slideshow for everyone.
   target: 20 * 1024, // still pictures aim below this …
   maxBytes: 40 * 1024, // … and are dropped above this
+  frameEvery: 500, // ms: never closer than this …
+  frameMax: 2000, // … nor further apart (while the upload keeps up)
+  frameBudget: 28 * 1024, // bytes per second for the pictures (per broker – about 230 kbit/s)
+  frameBacklog: 64 * 1024, // a relay socket with more than this still to send: the next picture waits, smaller
+  widths: [192, 256, 320], // the 4:3 widths the pictures step through
   resendSame: 6000, // an unchanged picture is resent only this often (keeps the "x s ago" honest)
   streamGrace: 8000, // viewer: announced video that hasn't arrived after this long → ask for pictures
+  dropAfter: 6000, // sender: nobody has watched the video for this long → the track is stopped, the game stops drawing it
+  // sender: video bitrate per watcher – full while one or two watch, then shared so three watchers (a four-player run
+  // where everyone watches everyone) cost about as much upload as two: each player also decodes up to three videos
+  videoBitrate: 400000,
+  videoBudget: 900000,
+  videoMinBitrate: 250000,
 };
+
+// A 3DS picture is 3D – the camera moves, the whole screen changes – at 400×480: the encoder gets more bits and keeps
+// the frame rate (contentHint 'motion', degradation 'maintain-framerate': under load a little softer, never a slideshow)
+// instead of every pixel at a rate it can't hold ('detail' drops frames). Measured with Pokémon Y at 3× resolution on a
+// throttled CPU (T93): 20 a second cost the sender's page ~1 ms less per game frame than 30 but delivered 18 instead of
+// 26 frames – 30 it is; the page draws the video only at that rate now (ctrplayer.mjs), not on every game frame. The 2D
+// systems stay pixel-sharp ('detail').
+const VIDEO = {
+  '3ds': { scale: 1.5, fps: 30, hint: 'motion' },
+  default: { scale: 1, fps: 30, hint: 'detail' },
+};
+const videoOf = (system) => VIDEO[system] || VIDEO.default;
+
+/** Video bitrate for each of `n` watchers' peers (bps) – a 3DS picture gets half again as much. */
+export function videoBitrate(n, system) {
+  const k = videoOf(system).scale;
+  return Math.round(k * Math.max(SCREEN.videoMinBitrate, Math.min(SCREEN.videoBitrate, SCREEN.videoBudget / Math.max(1, n))));
+}
+
+/** The video's frame rate and content hint for a system: { fps, hint }. */
+export function videoParams(system) {
+  const { fps, hint } = videoOf(system);
+  return { fps, hint };
+}
+
+/** The next still picture's size and quality after one of `bytes` went out (q: { maxW, quality }) – a new q. */
+export function nextFrameQuality(q, bytes) {
+  const W = SCREEN.widths;
+  let { maxW, quality } = q;
+  const i = Math.max(0, W.indexOf(maxW));
+  if (bytes > SCREEN.target) {
+    if (quality > 0.35) quality = Math.max(0.3, Math.round((quality - 0.1) * 100) / 100);
+    else if (i > 0) [maxW, quality] = [W[i - 1], 0.5];
+  } else if (bytes < SCREEN.target / 2) {
+    if (quality < 0.6) quality = Math.round((quality + 0.05) * 100) / 100;
+    else if (i < W.length - 1) [maxW, quality] = [W[i + 1], 0.45];
+  }
+  return { ...q, maxW: W.includes(maxW) ? maxW : W[0], quality };
+}
+
+/** How long until the next still picture, after one of `bytes` (sealed) went out with `backlog` bytes still queued. */
+export function frameDelay(bytes, backlog = 0) {
+  const ms = (bytes / SCREEN.frameBudget) * 1000;
+  const back = backlog > SCREEN.frameBacklog ? (backlog / SCREEN.frameBudget) * 1000 : 0;
+  return Math.round(Math.min(SCREEN.frameMax * 2, Math.max(SCREEN.frameEvery, Math.min(SCREEN.frameMax, ms) + back)));
+}
 const FRAME_TYPES = ['image/jpeg', 'image/webp', 'image/png'];
 
 function b64(u8) {
@@ -94,6 +155,11 @@ const P2P_RETRY = 90000; // P2P down while the relay hears a partner → rejoin 
 // P2P up to some partners but not to another one that the relay hears: rejoining drops the working links for a
 // moment (and their video), and the missing player retries from their side anyway – so only now and then.
 const P2P_PARTIAL_RETRY = 5 * 60000;
+// A direct link that says nothing for this long (every peer sends 'alive' every HEARTBEAT) no longer counts as one: after a
+// connection was built anew, Trystero can drop a peer without telling (a replaced connection whose handshake never
+// finished – no onPeerLeave), or keep a data channel that looks open but carries nothing. Messages sent "directly" then
+// vanished – a link invite went nowhere ("no answer"), nothing fell back to the relay. Anything heard again revives it.
+const P2P_SILENT = HEARTBEAT * 3;
 const ALL_SLOTS = ['p1', 'p2', 'p3', 'p4']; // when the caller doesn't pass the run's slots
 const RETAINED_FRESH = 35000; // a retained "online" counts only when it is younger than this (by its own timestamp)
 /** No sign of life for this long → the partner counts as gone (app.mjs uses the same window). */
@@ -122,7 +188,7 @@ function relayGroup(clients) {
     },
   };
 }
-const NO_SCREEN ={ known: false, active: false, mode: null, url: null, blob: null, at: 0, since: 0, system: null };
+const NO_SCREEN = { known: false, active: false, held: false, mode: null, url: null, blob: null, at: 0, since: 0, system: null };
 
 /** Message carrying one still picture of the sender's game. */
 export function screenFrame(from, bytes, mime, system, at = Date.now()) {
@@ -188,9 +254,13 @@ export class SyncLink {
     this.onWantVis = null;
     this.iid = newId(); // this link instance – tells our own relay echo apart from another device of the same slot
     this.peers = new Map(); // P2P peer id → its slot (null until its hello arrived)
+    this.heard = new Map(); // P2P peer id → when it last sent anything over the direct link (or joined)
+    this.linkIds = new Set(); // ids of recent link-session control messages (they may come directly and over the relay)
     this.seenIds = new Set(); // ids of recent chat/screen messages (they may arrive over P2P and several brokers)
     this.clockOffsets = {}; // slot → our clock minus theirs, from their live messages
     this.clockOffset = 0; // the same for whoever spoke last (older callers)
+    this.linkListeners = new Set(); // link sessions (web/lib/linksession.mjs): fn(msg) per message
+    this.worldListeners = new Set(); // Shared World (web/lib/sharedworld.mjs): fn(msg, via) per presence message
   }
 
   /** The other slots of the run (all four when the caller didn't say). */
@@ -291,7 +361,10 @@ export class SyncLink {
       }
       this.trysteroRoom = null;
       this.ops = null;
+      this.linkAct = this.linkBinAct = null;
+      this.worldAct = null;
       this.peers.clear();
+      this.heard.clear();
       this.peerId = null;
       this._set({ p2p: 'connecting' }); // no direct link to anybody until the room is joined again
       this.p2pRestarts = (this.p2pRestarts || 0) + 1;
@@ -470,6 +543,7 @@ export class SyncLink {
   /** Per player: no sign of life for PARTNER_TTL (and no direct link to them) → that player is gone. */
   _checkPartner() {
     if (this.stopped) return;
+    this._prunePeers();
     const now = Date.now();
     const direct = this._p2pSlots();
     for (const [slot, p] of Object.entries(this.status.partners)) if (!direct.has(slot) && !(now - p.seen <= PARTNER_TTL)) this._gone(slot);
@@ -521,9 +595,159 @@ export class SyncLink {
       return changed;
     }
     if (this._dup(msg.mid)) return null; // same chat / screen message over P2P and the relay (or two brokers)
-    if (msg.kind === 'msg') this.onMessage?.(msg);
+    if (msg.kind === 'msg' && msg.payload?.link) this._linkIn(msg.payload.link, null, 'relay');
+    else if (msg.kind === 'msg' && msg.payload?.world) this._worldIn(msg.payload.world, null, 'relay');
+    else if (msg.kind === 'msg') this.onMessage?.(msg);
     else if (typeof msg.kind === 'string' && msg.kind.startsWith('screen-')) this._screenIn(msg);
     return null;
+  }
+
+  // --- link sessions --------------------------------------------------------------
+  /** Messages of link sessions: fn(msg) with msg.from = the sender's slot. Returns the unsubscribe function. */
+  onLink(fn) {
+    this.linkListeners.add(fn);
+    return () => this.linkListeners.delete(fn);
+  }
+
+  /** Is there a live direct (P2P) link to `slot` – what a link session's buttons need? */
+  linkDirect(slot) {
+    return this._p2pSlots().has(slot);
+  }
+
+  /**
+   * How the data channel to `slot` runs: 'direct' (peer to peer, also through a NAT) or 'relayed' (through a TURN
+   * server – still end-to-end encrypted, a little slower), from the connection's selected ICE candidate pair; null when
+   * unknown (no peer, no stats yet).
+   */
+  async linkRoute(slot) {
+    const pcs = this.trysteroRoom?.getPeers?.() || {};
+    for (const peer of this._peersOf(slot)) {
+      const pc = pcs[peer];
+      if (!pc?.getStats) continue;
+      try {
+        const stats = await pc.getStats();
+        const byId = new Map();
+        stats.forEach((r) => byId.set(r.id, r));
+        let pair = null;
+        stats.forEach((r) => {
+          if (r.type === 'transport' && r.selectedCandidatePairId) pair = byId.get(r.selectedCandidatePairId) || pair;
+        });
+        if (!pair) stats.forEach((r) => { if (r.type === 'candidate-pair' && r.state === 'succeeded' && (r.nominated || r.selected)) pair = pair || r; });
+        if (!pair) continue;
+        const types = [byId.get(pair.localCandidateId)?.candidateType, byId.get(pair.remoteCandidateId)?.candidateType];
+        return { route: types.includes('relay') ? 'relayed' : 'direct', rtt: Number.isFinite(pair.currentRoundTripTime) ? Math.round(pair.currentRoundTripTime * 1000) : null };
+      } catch {
+        // a closing connection
+      }
+    }
+    return null;
+  }
+
+  /**
+   * A link-session message to `slots` over the direct link (each peer of each slot). `relayToo`: control messages
+   * (invite, answer, bye) also go over the relay when there is no direct link; buttons never do (60 a second).
+   * Returns true when it went out directly to every slot.
+   */
+  sendLink(msg, slots, { relayToo = false, always = false } = {}) {
+    if (this.stopped) return false;
+    // `always` (invite, answer, goodbye – a few a session): over the relay as well, even while the direct link looks
+    // fine – it can look fine and carry nothing (see P2P_SILENT); `lid` lets the receiver drop the second copy
+    const m = { ...msg, from: this.slot, at: Date.now(), ...(always ? { lid: newId() } : {}) };
+    if (relayToo) this._prunePeers();
+    let all = true;
+    for (const slot of slots) {
+      const peers = this.linkAct && this.status.p2p === 'connected' ? this._peersOf(slot) : [];
+      if (!peers.length) all = false;
+      for (const target of peers) {
+        try {
+          this.linkAct.send(m, { target })?.catch?.(() => {});
+        } catch (e) {
+          console.warn('link send failed', e);
+        }
+      }
+    }
+    if ((!all && relayToo) || always) this.sendMessage({ link: m });
+    return all;
+  }
+
+  /**
+   * A link-session message with a big binary part (a running game's state) to `slots`, over the direct link only: the
+   * bytes go as they are – no base64, no JSON, one transfer Trystero splits into chunks – and arrive as `msg.bin`.
+   * Returns true when it went out to every slot.
+   */
+  sendLinkBinary(msg, bytes, slots) {
+    if (this.stopped || !this.linkBinAct || this.status.p2p !== 'connected') return false;
+    const meta = { msg: { ...msg, from: this.slot, at: Date.now() } };
+    let all = true;
+    for (const slot of slots) {
+      const peers = this._peersOf(slot);
+      if (!peers.length) all = false;
+      for (const target of peers) this.linkBinAct.send(bytes, { target, metadata: meta })?.catch?.((e) => console.warn('link send failed', e));
+    }
+    return all;
+  }
+
+  _linkIn(msg, peerId, via = 'p2p') {
+    if (this.stopped || !msg || typeof msg !== 'object' || typeof msg.from !== 'string' || msg.from === this.slot) return;
+    if (!this.others.includes(msg.from)) return;
+    if (peerId) this._peerSlot(peerId, msg.from);
+    if (typeof msg.lid === 'string' && msg.lid) { // (the same control message directly and over the relay: once)
+      if (this.linkIds.has(msg.lid)) return;
+      this.linkIds.add(msg.lid);
+      if (this.linkIds.size > 256) this.linkIds.delete(this.linkIds.values().next().value);
+    }
+    for (const fn of this.linkListeners) {
+      try {
+        fn(msg, via);
+      } catch (e) {
+        console.warn('link listener failed', e);
+      }
+    }
+  }
+
+  // --- Shared World (docs/MULTIPLAYER.md › 9) ---------------------------------------------------------------
+  /** Presence messages of the partners (where they walk in their game): fn(msg, via). Returns the unsubscribe. */
+  onWorld(fn) {
+    this.worldListeners.add(fn);
+    return () => this.worldListeners.delete(fn);
+  }
+
+  /**
+   * A presence message to every other player over the direct link (its own action: never mixed with a link session's
+   * buttons). Returns the slots it reached directly – the caller sends the rest over the relay, much less often
+   * (`relay: true` – a few words through the encrypted relay, see web/lib/sharedworld.mjs SEND).
+   */
+  sendWorld(msg, { relay = false } = {}) {
+    if (this.stopped) return new Set();
+    const m = { ...msg, from: this.slot };
+    const reached = new Set();
+    if (this.worldAct && this.status.p2p === 'connected') {
+      for (const slot of this.others) {
+        for (const target of this._peersOf(slot)) {
+          try {
+            this.worldAct.send(m, { target })?.catch?.(() => {});
+            reached.add(slot);
+          } catch (e) {
+            console.warn('world send failed', e);
+          }
+        }
+      }
+    }
+    if (relay) this.sendMessage({ world: m });
+    return reached;
+  }
+
+  _worldIn(msg, peerId, via = 'p2p') {
+    if (this.stopped || !msg || typeof msg !== 'object' || typeof msg.from !== 'string' || msg.from === this.slot) return;
+    if (!this.others.includes(msg.from)) return;
+    if (peerId) this._peerSlot(peerId, msg.from);
+    for (const fn of this.worldListeners) {
+      try {
+        fn(msg, via);
+      } catch (e) {
+        console.warn('world listener failed', e);
+      }
+    }
   }
 
   _offset(slot, ms) {
@@ -542,18 +766,44 @@ export class SyncLink {
       if (this.stopped) return;
       this.trysteroMod = mod;
       const { joinRoom } = mod;
-      const room = joinRoom({ appId: APP_ID, password: this.secret }, this.room);
+      // TURN (souldew's bot hands out short-lived credentials, docs/MULTIPLAYER.md › "Transport"): players behind strict
+      // NATs then still get a data channel, relayed – the direct path is tried first. Without an answer in time: STUN only.
+      const ice = this.getIceServers ? await Promise.race([this.getIceServers().catch(() => null), new Promise((r) => setTimeout(() => r(null), 2500))]) : null;
+      if (this.stopped) return;
+      const servers = Array.isArray(ice) ? ice : ice?.iceServers;
+      const turnConfig = Array.isArray(servers) && servers.length ? servers : undefined;
+      // (relayOnly: the server was told to send everything through TURN – a test of the relayed path)
+      const relay = !!ice?.relayOnly && !!turnConfig;
+      const room = joinRoom({ appId: APP_ID, password: this.secret, ...(turnConfig ? { turnConfig } : {}), ...(relay ? { rtcConfig: { iceTransportPolicy: 'relay' } } : {}) }, this.room);
       this.trysteroRoom = room;
       const action = room.makeAction('ops');
       this.ops = action;
       // The vendored Trystero passes the sender as { peerId, …metadata } (older builds: the bare id). Without the id
       // no peer ever gets its slot – no per-player direct flags, no video, and a needless room rejoin every 5 min.
       action.onMessage = (data, from) => this._receive(data, 'p2p', typeof from === 'string' ? from : from?.peerId);
+      // link sessions (trades and battles, docs/MULTIPLAYER.md): their own ordered, reliable channel
+      const link = room.makeAction('link');
+      this.linkAct = link;
+      link.onMessage = (data, from) => this._linkIn(data, typeof from === 'string' ? from : from?.peerId);
+      // …and their big binary parts (sendLinkBinary): the message rides along as the transfer's metadata
+      const bin = room.makeAction('linkbin');
+      this.linkBinAct = bin;
+      bin.onMessage = (data, from) => {
+        const msg = from?.metadata?.msg; // (Trystero hands the sender over as { peerId, metadata })
+        if (msg && typeof msg === 'object' && (data instanceof ArrayBuffer || ArrayBuffer.isView(data))) {
+          this._linkIn({ ...msg, bin: data instanceof Uint8Array ? data : new Uint8Array(data.buffer || data, data.byteOffset || 0, data.byteLength) }, from.peerId);
+        }
+      };
+      // Shared World: the partners' positions, 10–15 a second while they walk (web/lib/sharedworld.mjs)
+      const world = room.makeAction('world');
+      this.worldAct = world;
+      world.onMessage = (data, from) => this._worldIn(data, typeof from === 'string' ? from : from?.peerId);
       // One peer per other player – plus possibly the same player in a second window / on a second device. The
       // link counts as connected while any peer that may be a partner is there; ops go to all peers at once.
       room.onPeerJoin = (peerId) => {
         if (this.stopped) return;
         if (!this.peers.has(peerId)) this.peers.set(peerId, null);
+        this.heard.set(peerId, Date.now());
         if (!this.peerId) this.peerId = peerId;
         this._p2pStatus();
         try {
@@ -568,6 +818,7 @@ export class SyncLink {
         if (this.stopped) return;
         const slot = this.peers.get(peerId);
         this.peers.delete(peerId);
+        this.heard.delete(peerId);
         this._peerGone(peerId, slot);
         this._p2pStatus();
       };
@@ -590,6 +841,12 @@ export class SyncLink {
 
   /** A peer told us its slot (hello / any message): keep peerId pointing at a partner, not at our own twin. */
   _peerSlot(peerId, slot) {
+    // a sign of life over the direct link – also from a peer _prunePeers dropped while Trystero still has it: back in
+    if (!this.peers.has(peerId) && this.trysteroRoom && this._trysteroHas(peerId)) {
+      this.peers.set(peerId, null);
+      this.p2pRevived = (this.p2pRevived || 0) + 1;
+    }
+    if (this.peers.has(peerId)) this.heard.set(peerId, Date.now());
     if (!this.peers.has(peerId) || this.peers.get(peerId) === slot) return;
     const was = this.peers.get(peerId);
     this.peers.set(peerId, slot);
@@ -598,12 +855,45 @@ export class SyncLink {
     this._p2pStatus();
   }
 
+  /** Does Trystero still have `peerId` as an active peer? (true when this Trystero build can't tell) */
+  _trysteroHas(peerId) {
+    const room = this.trysteroRoom;
+    if (typeof room?.getPeers !== 'function') return true;
+    try {
+      return Object.prototype.hasOwnProperty.call(room.getPeers() || {}, peerId);
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * Peers that no longer count as a direct link: gone from Trystero without an onPeerLeave, or silent for P2P_SILENT
+   * (every peer sends 'alive' every HEARTBEAT). Their messages then go over the relay; a later sign of life brings them
+   * back (_peerSlot), a link that stays down is rejoined (_checkPartner).
+   */
+  _prunePeers(now = Date.now()) {
+    if (this.stopped || !this.trysteroRoom || !this.peers.size) return;
+    let pruned = false;
+    for (const [peerId, slot] of [...this.peers]) {
+      const silent = now - (this.heard.get(peerId) ?? now) > P2P_SILENT;
+      if (!silent && this._trysteroHas(peerId)) continue;
+      this.peers.delete(peerId);
+      this.heard.delete(peerId);
+      this._peerGone(peerId, slot);
+      this.p2pPruned = (this.p2pPruned || 0) + 1;
+      this.lastP2PPrune = silent ? 'silent' : 'gone';
+      pruned = true;
+    }
+    if (pruned) this._p2pStatus();
+  }
+
   /** A peer left (or turned out to be our own twin): forget it for the screen share on both sides. */
   _peerGone(peerId, slot) {
     if (this.peerId === peerId || this.peers.get(this.peerId) === this.slot) this.peerId = [...this.peers].find(([, s]) => s !== this.slot)?.[0] || null;
     if (this.share) {
       this.share.streamPeers.delete(peerId);
       this.share.noStream = false; // a fresh link may carry video again
+      if (slot) this.share.noStreamFrom.delete(slot);
     }
     if (slot && slot !== this.slot && this.peerStreams[slot] && !this._peersOf(slot).length) {
       delete this.peerStreams[slot];
@@ -743,22 +1033,30 @@ export class SyncLink {
   // stop watching); as soon as one watcher is reachable over the relay only (or asked for pictures because the
   // video never arrived), everybody gets a small encrypted JPEG every 1.5 s instead – one broadcast on our own
   // relay topic (never retained) that every watcher reads. One format for all keeps the sender simple; mixed
-  // links are rare. Paused game / hidden window → the video track is disabled and no pictures are sent.
-  // Viewer: watchPartnerScreen(fn, slot) → fn({ slot, known, active, mode, stream, url, blob, at, since, system }).
+  // links are rare. Hidden window / no game → the video track is disabled and no pictures are sent. A game that is only
+  // paused (the pause button, Shared World's A menu, a rock-paper-scissors round) keeps its picture: the track stays on
+  // (a still canvas sends next to nothing) and the state says `held` – a disabled track would send black frames, and
+  // turning it back on starts the encoder over at a low, blurry quality.
+  // Viewer: watchPartnerScreen(fn, slot) → fn({ slot, known, active, held, mode, stream, url, blob, at, since, system }).
+  // Several at once (one per partner, views/partnerscreen.mjs) is fine: every partner is a peer of its own in the
+  // mesh, so each video arrives on its own connection (peerStreams per slot), and each partner decides video or
+  // pictures for itself – one partner on the relay only sends pictures while the others' videos keep running.
 
   /**
    * @param {object} source
    *   getStream?: () => MediaStream|null|Promise   live video of the game (P2P path)
    *   getSnapshot?: ({ maxW, quality, type }) => Promise<Blob|null>   small still picture (relay path)
-   *   isActive?: () => boolean   false while the game is paused / not running
+   *   isActive?: () => boolean   false while no game is running (nothing to show)
+   *   isPaused?: () => boolean   the game is there but stands still – the picture is kept, the partners see it held
    *   system?: 'nds'|'gba'|'gbc'|'gb'
    */
   startScreenShare(source = {}) {
     if (this.stopped) return;
     this.stopScreenShare(true);
     const s = {
-      src: source, mode: null, stream: null, streamPeers: new Set(), limited: new Set(), noStream: false,
-      busy: false, lastState: 0, lastFrame: 0, lastHash: 0, q: { maxW: 192, quality: 0.5, type: 'image/jpeg' },
+      src: source, mode: null, modes: {}, modesSig: '{}', stream: null, streamPeers: new Set(), limited: new Set(), noStream: false,
+      noStreamFrom: new Set(), imageSlots: [], idleSince: 0, frameTimer: null, frameBusy: false,
+      busy: false, lastState: 0, lastFrame: 0, lastHash: 0, q: { maxW: SCREEN.widths[1], quality: 0.5, type: 'image/jpeg' },
     };
     this.share = s;
     s.timer = setInterval(() => this._shareTick(), SCREEN.tick);
@@ -772,16 +1070,20 @@ export class SyncLink {
     if (!s) return;
     this.share = null;
     clearInterval(s.timer);
+    clearTimeout(s.frameTimer);
+    s.frameTimer = null;
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', s.onVis);
     this._dropStream(s);
     if (!silent && s.mode) this._screenSend({ kind: 'screen-state', from: this.slot, active: false, mode: null }).catch(() => {});
   }
 
+  /** The video track stopped and taken off every peer – the game page then stops drawing it (ctrplayer.mjs, player.html). */
   _dropStream(s) {
     const stream = s.stream;
     s.stream = null;
     s.streamPeers = new Set();
     s.limited = new Set();
+    s.idleSince = 0;
     if (!stream) return;
     try {
       this.trysteroRoom?.removeStream(stream);
@@ -815,29 +1117,69 @@ export class SyncLink {
     // throttling) – so in the app only the emulator decides; in a browser a hidden tab really stops.
     let active = typeof document === 'undefined' || !document.hidden || !!globalThis.sls?.native;
     const backgrounded = !active; // tab in the background: the game may well run, there's just no picture
+    let held = false;
     try {
       if (active && s.src.isActive) active = !!s.src.isActive();
+      held = active && !!s.src.isPaused?.();
     } catch {
       active = false; // emulator iframe gone / not ready
     }
     const watchers = this._watching();
     const wanted = watchers.length > 0;
-    // video only when every watcher has a direct link – see above
+    // Each watcher on its own: video when there is a direct link to them (and the video reaches them), still pictures
+    // otherwise – one watcher on the relay only no longer turns everybody's video into pictures (T93).
     const direct = this._p2pSlots();
-    const targets = watchers.flatMap((slot) => this._peersOf(slot));
-    const p2p = wanted && !!this.trysteroRoom && watchers.every((slot) => direct.has(slot));
-    let mode = null;
-    if (active && wanted) mode = p2p && s.src.getStream && !s.noStream && (await this._ensureStream(s, targets)) ? 'stream' : 'image';
-    if (this.stopped || this.share !== s) return;
-    if (s.stream) for (const tr of s.stream.getVideoTracks()) tr.enabled = mode === 'stream';
-    if (mode === 'stream' && s.limited.size < s.streamPeers.size) this._limitBitrate(s);
-    const now = Date.now();
-    if (mode !== s.mode || (wanted && now - s.lastState > SCREEN.wantEvery)) {
-      s.mode = mode;
-      s.lastState = now;
-      await this._screenSend({ kind: 'screen-state', from: this.slot, active: !!mode, mode, system: s.src.system || null, ...(backgrounded ? { paused: true } : {}) });
+    const canStream = !!this.trysteroRoom && !!s.src.getStream && !s.noStream;
+    let streamSlots = canStream ? watchers.filter((slot) => direct.has(slot) && !s.noStreamFrom.has(slot)) : [];
+    if (active && streamSlots.length) {
+      const ok = await this._ensureStream(s, streamSlots.flatMap((slot) => this._peersOf(slot)));
+      if (!ok) streamSlots = [];
     }
-    if (mode === 'image') await this._sendFrame(s);
+    if (this.stopped || this.share !== s) return;
+    const modes = {};
+    if (active) for (const slot of watchers) modes[slot] = streamSlots.includes(slot) ? 'stream' : 'image';
+    const imageSlots = watchers.filter((slot) => modes[slot] === 'image');
+    // (older apps read `mode` alone: pictures as soon as anybody gets pictures, as before)
+    const mode = !active || !wanted ? null : imageSlots.length ? 'image' : 'stream';
+    const streaming = active && streamSlots.length > 0;
+    if (s.stream) for (const tr of s.stream.getVideoTracks()) tr.enabled = streaming;
+    if (streaming && (s.limited.size < s.streamPeers.size || s.limitN !== s.streamPeers.size)) this._limitBitrate(s);
+    const now = Date.now();
+    // nobody watches the video anymore: after a moment (a tile popped out and back in again shouldn't start the
+    // encoder over) the track is stopped and taken off the peers – the game no longer draws a picture for it
+    if (s.stream && !streaming) {
+      if (!s.idleSince) s.idleSince = now;
+      else if (now - s.idleSince >= SCREEN.dropAfter) this._dropStream(s);
+    } else s.idleSince = 0;
+    held = held && !!mode;
+    const sig = JSON.stringify(modes);
+    if (mode !== s.mode || sig !== s.modesSig || held !== !!s.held || (wanted && now - s.lastState > SCREEN.wantEvery)) {
+      s.mode = mode;
+      s.modes = modes;
+      s.modesSig = sig;
+      s.held = held;
+      s.lastState = now;
+      await this._screenSend({ kind: 'screen-state', from: this.slot, active: !!mode, mode, modes, system: s.src.system || null, ...(backgrounded ? { paused: true } : {}), ...(held ? { held: true } : {}) });
+    }
+    s.imageSlots = imageSlots;
+    if (imageSlots.length && !s.frameTimer && !s.frameBusy) this._frameLoop(s);
+  }
+
+  /** Still pictures for the watchers without video: the next as soon as the upload allows (frameDelay). */
+  async _frameLoop(s) {
+    s.frameTimer = null;
+    if (this.stopped || this.share !== s || !s.imageSlots.length) return;
+    s.frameBusy = true;
+    let wait = SCREEN.frameMax;
+    try {
+      wait = await this._sendFrame(s);
+    } catch (e) {
+      console.warn('screen picture', e);
+    } finally {
+      s.frameBusy = false;
+    }
+    if (this.stopped || this.share !== s || !s.imageSlots.length) return;
+    s.frameTimer = setTimeout(() => this._frameLoop(s), wait);
   }
 
   /** Our video on the peers in `targets` (the watchers' peers): added for new ones, taken from those who left. */
@@ -860,6 +1202,16 @@ export class SyncLink {
         tr.stop();
         stream.removeTrack(tr);
       });
+      // pixel art: keep every pixel sharp and give up frames under load, never the resolution (a 3DS game: the frame
+      // rate – see VIDEO)
+      const { hint } = videoParams(s.src.system);
+      for (const tr of stream.getVideoTracks()) {
+        try {
+          if ('contentHint' in tr) tr.contentHint = hint;
+        } catch {
+          // read-only in this browser
+        }
+      }
       s.stream = stream;
     }
     for (const peer of [...s.streamPeers]) {
@@ -890,9 +1242,17 @@ export class SyncLink {
     return !this.stopped && this.share === s;
   }
 
-  // Canvas tracks run at the canvas' full size (often > 1000 px on a retina screen) – cap what goes out.
+  // Canvas tracks run at the canvas' full size (often > 1000 px on a retina screen) – cap what goes out. With more
+  // watchers each one's share gets smaller (videoBitrate) – a change in their number sets every peer again.
   _limitBitrate(s) {
     const track = s.stream?.getVideoTracks()[0];
+    if (s.limitN !== s.streamPeers.size) {
+      s.limitN = s.streamPeers.size;
+      s.limited = new Set();
+    }
+    const system = s.src?.system;
+    const maxBitrate = videoBitrate(s.streamPeers.size, system);
+    const maxFramerate = videoParams(system).fps;
     for (const peer of s.streamPeers) {
       if (s.limited.has(peer)) continue;
       try {
@@ -901,8 +1261,12 @@ export class SyncLink {
         if (!sender) continue;
         const p = sender.getParameters();
         if (!p.encodings?.length) continue; // not negotiated yet → next tick
-        const w = track.getSettings?.().width || 0;
-        Object.assign(p.encodings[0], { maxBitrate: 400000, maxFramerate: 15, scaleResolutionDownBy: Math.max(1, w / 384) });
+        const set = track.getSettings?.() || {};
+        const w = set.width || 0;
+        // (like the still pictures: the width of a 4:3 picture – the DS side by side, 512×192, goes out at its own size)
+        const fit = set.height ? Math.min(w, (set.height * 4) / 3) : w;
+        Object.assign(p.encodings[0], { maxBitrate, maxFramerate, scaleResolutionDownBy: Math.max(1, fit / 384) });
+        if (videoParams(system).hint === 'motion') p.degradationPreference = 'maintain-framerate';
         s.limited.add(peer);
         sender.setParameters(p).catch(() => s.limited.delete(peer));
       } catch {
@@ -911,42 +1275,63 @@ export class SyncLink {
     }
   }
 
+  /** What the relay sockets still have to send (bytes) – the pictures wait while it piles up. */
+  _relayBacklog() {
+    let most = 0;
+    for (const c of this.mqtt?.clients || []) {
+      if (!c.connected) continue;
+      const st = c.stream;
+      const n = Math.max(st?.socket?.bufferedAmount || 0, st?._socket?.bufferedAmount || 0, st?.writableLength || 0);
+      if (n > most) most = n;
+    }
+    return most;
+  }
+
+  /** One still picture for the watchers without video (s.imageSlots); returns the ms until the next one. */
   async _sendFrame(s) {
-    if (!s.src.getSnapshot) return;
-    if (!(this.ops && this.status.p2p === 'connected') && !this.mqtt?.connected) return;
+    const slots = s.imageSlots;
+    if (!s.src.getSnapshot || !slots.length) return SCREEN.frameMax;
+    if (!(this.ops && this.status.p2p === 'connected') && !this.mqtt?.connected) return SCREEN.frameMax;
+    const backlog = this._relayBacklog();
+    if (backlog > SCREEN.frameBacklog) {
+      s.q = nextFrameQuality(s.q, SCREEN.target * 2); // (smaller from now on)
+      return frameDelay(0, backlog);
+    }
+    // paused: the picture stands still – no need to take it again before it is due anyway
+    const now0 = Date.now();
+    if (s.held && s.lastFrame && now0 - s.lastFrame < SCREEN.resendSame) return SCREEN.frameMax;
     let blob = null;
     try {
       blob = await s.src.getSnapshot({ ...s.q });
     } catch {
       blob = null;
     }
-    if (this.stopped || this.share !== s || !blob?.size) return;
+    if (this.stopped || this.share !== s || !blob?.size) return SCREEN.frameMax;
     const bytes = new Uint8Array(await blob.arrayBuffer());
-    if (this.stopped || this.share !== s) return;
-    // keep pictures small: step quality (then size) down when over target, back up when well under
-    if (bytes.length > SCREEN.target) {
-      s.q.quality = Math.max(0.25, Math.round((s.q.quality - 0.1) * 100) / 100);
-      if (s.q.quality <= 0.3) s.q.maxW = Math.max(128, s.q.maxW - 32);
-    } else if (bytes.length < SCREEN.target / 2 && s.q.quality < 0.5) {
-      s.q.quality = Math.round((s.q.quality + 0.05) * 100) / 100;
-    }
-    if (bytes.length > SCREEN.maxBytes) return;
+    if (this.stopped || this.share !== s) return SCREEN.frameMax;
+    // keep pictures small: quality, then size, step down when over target, back up when well under
+    s.q = nextFrameQuality(s.q, bytes.length);
+    if (bytes.length > SCREEN.maxBytes) return SCREEN.frameEvery;
     const now = Date.now();
     const h = fnv(bytes);
-    if (h === s.lastHash && now - s.lastFrame < SCREEN.resendSame) return;
+    if (h === s.lastHash && now - s.lastFrame < SCREEN.resendSame) return SCREEN.frameEvery * 2;
     s.lastHash = h;
     s.lastFrame = now;
-    await this._screenSend(screenFrame(this.slot, bytes, blob.type, s.src.system, now), true);
+    // (for those watchers only – a watcher with video ignores it; over the direct link only if one of them has it)
+    const direct = this._p2pSlots();
+    const msg = { ...screenFrame(this.slot, bytes, blob.type, s.src.system, now), to: slots };
+    await this._screenSend(msg, true, slots, { p2p: slots.some((sl) => direct.has(sl)) });
+    return frameDelay(bytes.length * 1.4, this._relayBacklog()); // (sealed in base64: ≈ 4/3 of the picture)
   }
 
   /**
    * P2P when connected (to every peer), and the relay's screen topic – encrypted, not retained. `slots`: who it is
-   * for (our watchers by default; the watched player for a 'screen-want').
+   * for (our watchers by default; the watched player for a 'screen-want'). `p2p: false`: the relay only.
    */
-  async _screenSend(msg, oneWay = false, slots = this._watching()) {
+  async _screenSend(msg, oneWay = false, slots = this._watching(), { p2p = true } = {}) {
     if (this.stopped) return;
     if (!msg.mid) msg = { ...msg, mid: newId() }; // the copy over the other path / another broker is dropped
-    if (this._p2pSend(msg)) {
+    if (p2p && this._p2pSend(msg)) {
       // Pictures go one way only while every watcher really talks to us directly – after their app came
       // back on the relay alone, a stale P2P link would swallow them.
       const direct = this._p2pSlots();
@@ -1038,10 +1423,8 @@ export class SyncLink {
       else this.screenWants.delete(msg.from);
       this.partnerWants = Math.max(0, ...[...this.screenWants.values()].map((w) => w.at));
       if (this.share) {
-        if (msg.images && !this.share.noStream) {
-          this.share.noStream = true;
-          this._dropStream(this.share);
-        }
+        // (the video never reached that player: pictures for them – the others keep their video)
+        if (msg.images) this.share.noStreamFrom.add(msg.from);
         if (msg.want && !was) this.share.lastState = 0;
         if (!!msg.want !== was) setTimeout(() => this._shareTick(), 0);
       }
@@ -1051,8 +1434,12 @@ export class SyncLink {
     if (!this.others.includes(slot)) return;
     const ps = this.screens[slot] || NO_SCREEN;
     if (msg.kind === 'screen-state') {
-      const mode = msg.active ? (msg.mode === 'stream' ? 'stream' : 'image') : null;
-      const patch = { known: true, active: !!msg.active, paused: !msg.active && !!msg.paused, mode, system: typeof msg.system === 'string' ? msg.system : ps.system };
+      // (each watcher's own: `modes` – older apps send `mode` for everybody)
+      const own = msg.modes && typeof msg.modes === 'object' ? msg.modes[this.slot] : undefined;
+      const said = own === 'stream' || own === 'image' ? own : msg.mode;
+      const mode = msg.active ? (said === 'stream' ? 'stream' : 'image') : null;
+      // held: the partner's game is paused – their picture stands still but is still theirs (older apps never say so)
+      const patch = { known: true, active: !!msg.active, paused: !msg.active && !!msg.paused, held: !!msg.active && !!msg.held, mode, system: typeof msg.system === 'string' ? msg.system : ps.system };
       if (mode === 'stream' && ps.mode !== 'stream') patch.since = Date.now();
       if (mode !== 'image') Object.assign(patch, { url: null, blob: null });
       this._emitScreen(slot, patch);
@@ -1060,6 +1447,7 @@ export class SyncLink {
     }
     if (msg.kind === 'screen-frame') {
       if (!this._watched(slot) && !this.onPartnerScreen) return;
+      if (Array.isArray(msg.to) && !msg.to.includes(this.slot)) return; // (for the watchers without video – we have it)
       const frame = readScreenFrame(msg);
       if (!frame) return;
       const url = typeof URL !== 'undefined' && URL.createObjectURL ? URL.createObjectURL(frame.blob) : null;

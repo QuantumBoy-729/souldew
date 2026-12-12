@@ -3,6 +3,7 @@
 import { html, useState, useEffect } from '/vendor/htm-preact.mjs';
 import { t } from '../lib/i18n.mjs';
 import { Modal, Led, openExternal, useApp } from '../lib/ui.mjs';
+import { skipUpdatedToast } from '../lib/whatsnew.mjs';
 import { Icon } from '../lib/icons.mjs';
 import { PLATFORM, shortcut } from '../lib/platform.mjs';
 import { parseNotes, inlineNotes } from '/shared/notes.mjs';
@@ -18,6 +19,8 @@ const setDismissed = (v) => {
   dismissed = v;
   for (const fn of dismissListeners) fn(v);
 };
+/** Did this launch say "Updated to …"? (the one-time GitHub star question stays away then: shared/starask.mjs) */
+export const updatedThisLaunch = () => updatedToastShown;
 
 export function useUpdate() {
   const [s, setS] = useState(null);
@@ -123,14 +126,13 @@ function ManualModal({ s, open, onClose }) {
       <li>${t('upd.manual2', 'In the Finder window that opened, drag souldew onto Applications and choose “Replace”.')}</li>
       <li>${t('upd.manual3', 'Open souldew again.')}</li>
     </ol>
-    <p class="small muted">${t('upd.dataSafe', 'Your runs, saves and settings are kept: they live in your Library folder, not inside the app.')}</p>
-    <p class="small muted">${t('upd.gatekeeper', 'If macOS says it can’t check the app for malicious software, right-click it in Applications › Open › Open. That is needed once because souldew is not notarized by Apple.')}</p>`}
+    <p class="small muted">${t('upd.dataSafe', 'Your runs, saves and settings are kept: they live in your Library folder, not inside the app.')}</p>`}
   <//>`;
 }
 
 /** Sidebar card. Only in the desktop app, only while there is something to say. */
 export function UpdateBanner() {
-  const { toast, session } = useApp();
+  const { toast, session, status } = useApp();
   const s = useUpdate();
   const [hidden, setHidden] = useState(dismissed);
   const [notes, setNotes] = useState(false);
@@ -152,6 +154,8 @@ export function UpdateBanner() {
     }
     if (updatedToastShown) return;
     if (s.updatedFrom || (last && last !== s.current)) updatedToastShown = true;
+    // the update to 3.0: the "What's new" cards say it (views/whatsnew.mjs) – no toast on top of them
+    if (updatedToastShown && skipUpdatedToast(status?.config)) return;
     if (updatedToastShown) toast({ kind: 'ok', title: t('upd.updatedTitle', 'Updated'), text: t('upd.updated', 'souldew is now on version {version}.', { version: s.current }) });
   }, [s?.current]);
   useEffect(() => {

@@ -4,23 +4,42 @@ import { Icon } from '../lib/icons.mjs';
 import { t, ago, currentLang } from '../lib/i18n.mjs';
 import { IS_IOS } from '../lib/platform.mjs';
 import { api } from '../lib/api.mjs';
-import { buildLogText, serverErrorText } from '../lib/errors.mjs';
+import { buildLogText, serverErrorText, javaCrashText } from '../lib/errors.mjs';
 import { diag } from '../lib/diag.mjs';
 import { catalog, gameById, hackById, gameTitle, patchLabel, patchFits, patchDiag, genFromSystem } from '../lib/data.mjs';
-import { PRESETS, DEFAULT_VALUES, localizeRandomizer, randomSeed, sameSettings, withDefaults, fieldActive, fieldEnabled, forGen, buildValues } from '/shared/randomizer-options.mjs';
+import { PRESETS, DEFAULT_VALUES, localizeRandomizer, randomSeed, sameSettings, withDefaults, fieldActive, fieldEnabled, forGen, buildValues, lockedOptions, valuesForGame } from '/shared/randomizer-options.mjs';
 import { Cart, coverOf } from './library.mjs';
 import { RestartModal } from './restart.mjs';
 import { mySlotIn } from '../lib/restart.mjs';
-import { numberedName, baseRomsFor, needsIdenticalRom, pairJoin, joinGameId } from '/shared/restart.mjs';
+import { numberedName, baseRomsFor, needsIdenticalRom, pairJoin, joinGameId, isHackRun, ownWorldJoin, sharedSeedOf } from '/shared/restart.mjs';
 import { pairMate } from '/shared/pair-titles.mjs';
-import { ALL_SLOTS, slotsOf, runMode, othersOf, defaultRunName } from '/shared/slots.mjs';
+import { ALL_SLOTS, slotsOf, runMode, runSection, othersOf, defaultRunName } from '/shared/slots.mjs';
+import { NewTogether, TogetherJoinStep, TogetherBoard, TogetherIntro } from './playtogether.mjs';
 import { NUZLOCKE_RULES, joinNames, shinyNote } from '../lib/run.mjs';
+import { NEW_RUN_RULES, MODE_DEFAULTS } from '/shared/rules.mjs';
+import { ChallengeModes } from './modes.mjs';
+import { withModeRules, bossModeAvailable, MODE_RULE_KEYS } from '/shared/modes.mjs';
 import { suggestSlot } from '../lib/invitecode.mjs';
 import { Board, InviteBody } from './board.mjs';
 import { JoinCode } from './invitecode.mjs';
-import { NuzlockeRules, TypeHelpRule, LivesRule } from './nuzrules.mjs';
+import { NuzlockeRules, TypeHelpRule, SoulLinkRules, SoulLinkAuto, RulesSummary, BallsRule, LinkRules, GiftRule, RaidRules } from './nuzrules.mjs';
+import { RAID_SYSTEMS } from '/shared/live/raidhp.mjs';
+import { linkUnavailable } from '/shared/link.mjs';
+import { soulLinkRulesFrom, hostSlotOf } from '/shared/hostrules.mjs';
+import { rulesWithDefaults } from '/shared/rules.mjs';
+import { useAccount, useFriends } from '../lib/account.mjs';
+import { acceptInvite } from '../lib/friendinvite.mjs';
+import { FindPartnerLink } from './findpartner.mjs';
 import { FirstSteps } from './firststeps.mjs';
+import { IntroSaveOption, useIntroSave } from './introsave.mjs';
 import { SHINY_RATES, NORMAL_RATE, MIN_RATE, cleanShiny, shinyOdds, shinyNeedsHigh } from '/shared/shiny.mjs';
+import { applyTemplate, templateFromRules, differsFrom, rulesSummary } from '/shared/ruletemplates.mjs';
+import { soulLinkDefaults } from '/shared/hostrules.mjs';
+import { hasClock } from '/shared/clock.mjs';
+import { familyOfGame } from '/shared/savefile.mjs';
+import { prefillFor } from '../lib/hubprefill.mjs';
+import { useTemplate } from '../lib/mytemplates.mjs';
+import { TemplateBar } from './templatebar.mjs';
 
 /**
  * The SoulLink and the Nuzlocke section – one view, two modes (route `soullink` / `nuzlocke`):
@@ -30,6 +49,8 @@ import { SHINY_RATES, NORMAL_RATE, MIN_RATE, cleanShiny, shinyOdds, shinyNeedsHi
  *   one; `rom=` starts with that ROM – a ROM marked as a hack the catalog doesn't know)
  *   ?new=&from=<id>  → a new attempt of a run, in the mode of that run
  *   ?join=1          → join a SoulLink with a code (SoulLink only)
+ *   ?new=…&prefill=<key> → the wizard filled from the Community Hub (a lobby, a template, the weekly challenge –
+ *   web/lib/hubprefill.mjs)
  * A run opened under the other mode's route (old links, restarts, the board's "Play" round trip) moves to its own
  * section in place.
  */
@@ -40,12 +61,20 @@ export function SoulLinkView({ mode = 'soullink' }) {
     if (p.run && p.run !== runId) setRunId(p.run);
   }, [p.run]);
   // (`home`: the board's "All runs" – the overview of the section the open run belongs to)
-  const own = useOwnSection(mode, p.join !== undefined ? 'soullink'
-    : p.home !== undefined && !p.run ? manifest && runMode(manifest)
-      : p.run && p.new === undefined && manifest?.id === p.run ? runMode(manifest) : null);
+  // (a Play together lives in the SoulLink section: runSection)
+  const own = useOwnSection(mode, p.join !== undefined || p.together !== undefined ? 'soullink'
+    : p.home !== undefined && !p.run ? manifest && runSection(manifest)
+      : p.run && p.new === undefined && manifest?.id === p.run ? runSection(manifest) : null);
   if (!own) return null;
+  if (p.together !== undefined) return html`<${NewTogether} key=${p.rom || 'together'} romPick=${p.rom || null} />`;
   if (p.new !== undefined && p.from) return html`<${RestartRun} key=${p.from} from=${p.from} mode=${mode} />`;
-  if (p.new !== undefined) return html`<${NewRun} key=${mode} mode=${mode} gameId=${p.new} hackId=${p.hack} patchPick=${p.patch} romPick=${p.rom} />`;
+  if (p.new !== undefined) {
+    // from the hub: a lobby's, template's or challenge's game – a ROM hack by its base game
+    const pf = prefillFor(p.prefill);
+    const pfHack = pf?.gameId ? hackById(pf.gameId) : null;
+    return html`<${NewRun} key=${`${mode}:${p.prefill || ''}`} mode=${mode} gameId=${pfHack ? pfHack.baseGameId : p.new} hackId=${p.hack || pfHack?.id} patchPick=${p.patch} romPick=${p.rom}
+      friendPick=${p.friend} prefill=${pf} />`;
+  }
   if (p.join !== undefined) return html`<${JoinRun} />`;
   if (!p.run) return html`<${RunsHome} key=${mode} mode=${mode} />`;
   if (!manifest && missingRun === p.run) {
@@ -55,7 +84,7 @@ export function SoulLinkView({ mode = 'soullink' }) {
   }
   if (!manifest || manifest.id !== p.run) return html`<div class="empty-state"><p class="muted">${t('common.loading', 'Loading …')}</p></div>`;
   if (!Object.keys(manifest.outputs || {}).length && manifest.imported) return html`<${JoinRun} />`;
-  return html`<${Board} />`;
+  return runMode(manifest) === 'together' ? html`<${TogetherBoard} />` : html`<${Board} />`;
 }
 
 export const NuzlockeView = () => html`<${SoulLinkView} mode="nuzlocke" />`;
@@ -98,7 +127,9 @@ function liveOf(r, { runId, doc, me, onlineSlots }) {
 }
 
 /** "Nuzlocke" / "SoulLink · 3" – how a run is played, for lists. */
-export const modeLabel = (r) => (runMode(r) === 'nuzlocke' ? t('runs.modeSolo', 'Solo Nuzlocke') : t('runs.modeLink', 'SoulLink · {n}', { n: slotsOf(r).length }));
+export const modeLabel = (r) => (runMode(r) === 'nuzlocke' ? t('runs.modeSolo', 'Solo Nuzlocke')
+  : runMode(r) === 'together' ? t('pt.modeShort', 'Play together · {n}', { n: slotsOf(r).length })
+    : t('runs.modeLink', 'SoulLink · {n}', { n: slotsOf(r).length }));
 
 function RunCaption({ r }) {
   const app = useApp();
@@ -107,8 +138,8 @@ function RunCaption({ r }) {
   const who = slotsOf(r).map((x) => r.summary?.names?.[x] || r.players?.[x]?.name || x.toUpperCase()).join(', ');
   return html`<div class="run-cap">
     <span class="tiny muted ellipsis" title=${who}><b>${modeLabel(r)}</b> · ${who}</span>
-    <div class="row tight"><span class=${`chip run-st ${st}`}>${stateLabel(st)}</span>
-      <span class="tiny muted"><b class="alive-t">${s.alive || 0}</b> ${t('board.alive', 'alive')} · <b class="dead-t">${s.dead || 0}</b> ${t('board.dead', 'dead')}</span></div>
+    ${runMode(r) === 'together' ? null : html`<div class="row tight"><span class=${`chip run-st ${st}`}>${stateLabel(st)}</span>
+      <span class="tiny muted"><b class="alive-t">${s.alive || 0}</b> ${t('board.alive', 'alive')} · <b class="dead-t">${s.dead || 0}</b> ${t('board.dead', 'dead')}</span></div>`}
     ${liveOf(r, app).map((x) => html`<span class="tiny live-tag"><${Led} on color="green" blink=${!x.playing} />${x.playing ? t('runs.live', '{name} live', { name: x.name }) : t('runs.online', '{name} online', { name: x.name })}</span>`)}
   </div>`;
 }
@@ -168,7 +199,8 @@ export function DeleteRunModal({ r, onClose }) {
   return html`<${Modal} open=${true} onClose=${onClose} title=${t('runs.deleteTitle', 'Delete “{name}”?', { name: r.name })}
     footer=${html`<button class="btn ghost" onClick=${onClose}>${t('common.cancel', 'Cancel')}</button>
       <button class="btn danger" disabled=${busy} onClick=${go}>${t('runs.deleteConfirm', 'Delete run')}</button>`}>
-    <p class="muted">${t('runs.deleteText', 'This removes the run from this computer: the games built for it, the save files, the board with all encounters and deaths, and the invite.')}</p>
+    <p class="muted">${runMode(r) === 'together' ? t('pt.deleteText', 'This removes the run from this computer: its board, its log and the invite. Your game and its save stay – they belong to your library.')
+      : t('runs.deleteText', 'This removes the run from this computer: the games built for it, the save files, the board with all encounters and deaths, and the invite.')}</p>
     <p class="small faint">${runMode(r) === 'nuzlocke' ? t('runs.deleteTrashSolo', 'The folder is moved to the trash folder inside the app data (runs/.trash) – you can restore it by hand.')
       : slotsOf(r).length > 2 ? t('runs.deleteTrashGroup', 'The folder is moved to the trash folder inside the app data (runs/.trash) – you can restore it by hand. The copies of the other players are not affected.')
         : t('runs.deleteTrash', 'The folder is moved to the trash folder inside the app data (runs/.trash) – you can restore it by hand. Your partner’s copy is not affected.')}</p>
@@ -202,7 +234,7 @@ function RunStats({ runs, mode }) {
 function RunningHere({ mode }) {
   const { session, status, navigate, closeSession } = useApp();
   const run = session?.target.runId && (status?.runs || []).find((r) => r.id === session.target.runId);
-  if (!run || runMode(run) !== mode) return null;
+  if (!run || runSection(run) !== mode) return null;
   return html`<div class="panel row running-banner">
     <${Led} on color="green" /><span class="grow">${t('play.runningNow', 'Running now:')} <b>${session.target.label}</b></span>
     <button class="btn small primary" onClick=${() => navigate('play', session.target.params)}><${Icon} name="play" size=${14} />${t('play.backToGame', 'Back to the game')}</button>
@@ -219,6 +251,9 @@ function RunsHome({ mode }) {
   // still going first, then the one played last
   const when = (r) => r.summary?.lastPlayed || Date.parse(r.updatedAt) || 0;
   const runs = [...all].sort((a, b) => (runState(a) === 'active' ? 0 : 1) - (runState(b) === 'active' ? 0 : 1) || when(b) - when(a));
+  // Play together lives in the SoulLink section: its own shelf, after the SoulLinks (views/playtogether.mjs)
+  const togethers = solo ? [] : (status?.runs || []).filter((r) => runMode(r) === 'together').sort((a, b) => when(b) - when(a));
+  const startTogether = () => navigate('soullink', { together: '' });
   const board = (r) => { setRunId(r.id); navigate(mode, { run: r.id }); };
   const actions = (r) => {
     const playing = session?.target.runId === r.id;
@@ -235,7 +270,8 @@ function RunsHome({ mode }) {
   return html`<div class="stack-l">
     <div class="topbar"><div class="stack-s" style="gap:2px; margin-right:auto"><h1>${solo ? t('nav.nuzlocke', 'Nuzlocke') : t('nav.soullink', 'SoulLink')}</h1>
         <span class="small muted">${solo ? t('runs.leadSolo', 'Solo runs – just you against the game, tracked live.') : t('runs.leadLink', 'Runs for 2–4 players – the catches of each area are linked.')}</span></div>
-      ${runs.length > 0 && html`<div class="row">${!solo && joinBtn(false)}${hostBtn(false)}</div>`}</div>
+      ${(runs.length > 0 || togethers.length > 0) && html`<div class="row">${!solo && joinBtn(false)}
+        ${!solo && html`<button class="btn" onClick=${startTogether}><${Icon} name="friends" size=${16} />${t('pt.start', 'Play together')}</button>`}${hostBtn(false)}</div>`}</div>
     <${FirstSteps} mode=${mode} />
     <${RunningHere} mode=${mode} />
     <${RunStats} runs=${all} mode=${mode} />
@@ -246,6 +282,9 @@ function RunsHome({ mode }) {
         return html`<${RunCard} key=${r.id} r=${r} sub=${[h ? h.name : g ? gameTitle(g) : r.game?.title, ago(when(r))].filter(Boolean).join(' · ')}
           onOpen=${() => board(r)} actions=${actions(r)} />`;
       })}
+    </div></section>`}
+    ${togethers.length > 0 && html`<section class="stack"><h2>${t('pt.yourRuns', 'Playing together')}</h2><div class="shelf">
+      ${togethers.map((r) => html`<${RunCard} key=${r.id} r=${r} sub=${[t('pt.title', 'Play together'), ago(when(r))].join(' · ')} onOpen=${() => board(r)} actions=${actions(r)} />`)}
     </div></section>`}
     ${runs.length === 0 && (solo ? html`<div class="grid-2 entry-choices">
       <section class="panel entry host">
@@ -288,6 +327,7 @@ function RunsHome({ mode }) {
         ${joinBtn(true)}
       </section>
     </div>`)}
+    ${!solo && runs.length + togethers.length === 0 && html`<${TogetherIntro} onStart=${startTogether} onJoin=${() => navigate('soullink', { join: 1 })} />`}
   </div>`;
 }
 
@@ -300,19 +340,26 @@ function RestartRun({ from, mode }) {
     Promise.all([api.get(`/api/runs/${from}`), api.get(`/api/runs/${from}/doc`).catch(() => null)])
       .then(([m, doc]) => setOld(doc?.rules?.v ? { ...m, rules: doc.rules.v } : m)).catch((e) => setError(e.message));
   }, [from]);
-  const own = useOwnSection(mode, old ? runMode(old) : null);
+  const own = useOwnSection(mode, old ? runSection(old) : null);
   if (error) return html`<div class="warning error" role="alert">${error}</div>`;
   if (!old) return html`<div class="empty-state"><p class="muted">${t('common.loading', 'Loading …')}</p></div>`;
   if (!own) return null;
   return html`<${NewRun} gameId=${old.game?.id || ''} hackId=${old.game?.hackId} from=${old} mode=${runMode(old)} />`;
 }
 
-function Field({ f, value, onChange, disabled, values, gen }) {
+/** Why an option can't be had for this game (lockedOptions) – shown under it, greyed out. */
+const lockedText = (why) => (why === 'starters' ? t('new.lockStarters', 'Not in this ROM hack: it has its own intro, so its starters stay as they are.')
+  : why === 'tutors' ? t('new.lockTutors', 'Not in this ROM hack: its move tutors aren’t where the randomizer writes them, so they stay as they are.')
+    : why === 'shops' ? t('new.lockShops', 'Not in this ROM hack: its shops aren’t where the randomizer writes them, so they stay as they are.') : '');
+
+function Field({ f, value, onChange, disabled, values, gen, locked = null }) {
   if (f.type === 'head') return html`<div class="small muted" style="grid-column: 1 / -1; margin: 10px 0 2px; font-weight: 600">${f.label}</div>`;
-  const dep = !fieldEnabled(f, values);
+  const dep = !fieldEnabled(f, values) || !!locked;
+  if (locked) disabled = true;
+  const help = locked ? lockedText(locked) : f.help;
   if (f.type === 'bool') {
     return html`<label class="check" style=${dep ? 'opacity:.45' : ''}><input type="checkbox" checked=${!!value} disabled=${disabled || dep} onChange=${(e) => onChange(e.target.checked)} />
-      <span>${f.label}${f.help && html`<span class="hint">${f.help}</span>`}</span></label>`;
+      <span>${f.label}${help && html`<span class="hint">${help}</span>`}</span></label>`;
   }
   if (f.type === 'int') {
     return html`<label class="field" style=${dep ? 'opacity:.45' : ''}><span>${f.label}</span>
@@ -320,9 +367,9 @@ function Field({ f, value, onChange, disabled, values, gen }) {
   }
   // options of other generations stay hidden – unless an old run already uses one
   const options = f.options.filter(([v, , more]) => v === value || forGen(more, gen));
-  return html`<label class="field" style=${`grid-column: 1 / -1${dep ? '; opacity:.45' : ''}`}><span>${f.label}</span>
-    <select value=${value} disabled=${disabled || dep} onChange=${(e) => onChange(f.numeric ? Number(e.target.value) : e.target.value)}>${options.map(([v, l]) => html`<option value=${v}>${l}</option>`)}</select>
-    ${f.help && html`<span class="faint small">${f.help}</span>`}</label>`;
+  return html`<label class="field" style=${`grid-column: 1 / -1${dep && !locked ? '; opacity:.45' : ''}`}><span style=${locked ? 'opacity:.45' : ''}>${f.label}</span>
+    <select style=${locked ? 'opacity:.45' : ''} value=${value} disabled=${disabled || dep} onChange=${(e) => onChange(f.numeric ? Number(e.target.value) : e.target.value)}>${options.map(([v, l]) => html`<option value=${v}>${l}</option>`)}</select>
+    ${help && html`<span class="faint small">${help}</span>`}</label>`;
 }
 
 /** One-line summary of a saved preset (wild · starters · trainers), from the localized option labels. */
@@ -567,8 +614,12 @@ function ShinyOption({ support, gen, solo, hack, rate, trainers, onRate, onTrain
 
 /** The new-run wizard of one mode: a SoulLink (2–4 players, invite at the end) or a solo Nuzlocke (rules step).
  * A restart (`from`) always keeps the mode of the old run. */
-function NewRun({ gameId, hackId, patchPick, romPick, from, mode: sectionMode }) {
-  const { status, navigate, reloadStatus, setRunId, setMe } = useApp();
+function NewRun({ gameId, hackId, patchPick, romPick, friendPick, from, mode: sectionMode, prefill = null }) {
+  const { status, navigate, reloadStatus, setRunId, setMe, library } = useApp();
+  // souldew friends who play the other seats (signed in only): their name goes in, and they get an invite once it's built
+  const acct = useAccount();
+  const { data: friendData } = useFriends(!!acct.session?.signedIn);
+  const [invited, setInvited] = useState({}); // slot → friend card
   const { roms, patchesFor, preferredPatch, patchById, hackMissing } = useGameChoices(gameId || null, hackId);
   // `patchPick`: started from a patch the catalog doesn't know (library) – its base ROM and that patch come first
   const picked = !from ? patchById(patchPick) : null;
@@ -578,6 +629,7 @@ function NewRun({ gameId, hackId, patchPick, romPick, from, mode: sectionMode })
   const [patchId, setPatchId] = useState(() => (from ? (from.patch ? (patchesFor(rom).find((p) => p.sha1 && p.sha1 === from.patch.sha1) || preferredPatch(rom))?.id || null : null)
     : (picked && patchesFor(rom).some((p) => p.id === picked.id) ? picked.id : preferredPatch(rom)?.id || null)));
   const [inspect, setInspect] = useState(null);
+  const [recheck, setRecheck] = useState(0); // "Check again" (a check that ran out of time or memory – #78)
   const [randomize, setRandomize] = useState(from ? from.randomizer?.enabled !== false : true);
   const oldValues = from?.randomizer?.values && Object.keys(from.randomizer.values).length ? from.randomizer.values : null;
   // (the old run's generation: options of other generations – Gen 7's totems – don't decide which preset it was)
@@ -589,18 +641,37 @@ function NewRun({ gameId, hackId, patchPick, romPick, from, mode: sectionMode })
   const rnd = localizeRandomizer(t);
   const mode = from ? runMode(from) : sectionMode;
   const solo = mode === 'nuzlocke';
-  const [count, setCount] = useState(from && !solo ? Math.max(2, slotsOf(from).length) : 2);
+  const [count, setCount] = useState(from && !solo ? Math.max(2, slotsOf(from).length) : prefill?.seats && !solo ? prefill.seats : 2);
   const slots = ALL_SLOTS.slice(0, solo ? 1 : count);
   // a restarted Nuzlocke keeps its rules; a SoulLink's rules don't fit a Nuzlocke (and the other way round)
   const [nzRules, setNzRules] = useState(() => (from && runMode(from) === 'nuzlocke' && from.rules ? { ...NUZLOCKE_RULES, ...from.rules } : { ...NUZLOCKE_RULES }));
-  // the host's call for everyone: the battle helper's type matchups (a restart keeps the old run's choice)
+  // the battle helper's type matchups (a restart keeps the old run's choice)
   const [typeHelp, setTypeHelp] = useState(() => from?.rules?.typeHelp !== false);
-  // the lives rule, for both modes (off unless switched on; a restart keeps the old run's lives)
-  const [lives, setLives] = useState(() => ({ lives: from?.rules?.lives > 0 ? from.rules.lives : 0, livesPool: from?.rules?.livesPool === 'player' ? 'player' : 'shared' }));
+  // nothing counts before the first Poké Balls – on for a new run (a restart keeps an old run's "off")
+  const [startAtBalls, setStartAtBalls] = useState(() => (typeof from?.rules?.startAtBalls === 'boolean' ? from.rules.startAtBalls : NEW_RUN_RULES.startAtBalls));
+  // the challenge modes – the lives rule and the rest (shared/modes.mjs; off unless switched on; a restarted Nuzlocke
+  // keeps the old run's)
+  const [lives, setLives] = useState(() => ({
+    lives: from?.rules?.lives > 0 ? from.rules.lives : 0, livesPool: from?.rules?.livesPool === 'player' ? 'player' : 'shared',
+    ...Object.fromEntries(Object.entries(MODE_DEFAULTS).map(([k, v]) => [k, from && runMode(from) === 'nuzlocke' && from.rules?.[k] !== undefined ? from.rules[k] : v])),
+  }));
+  // (Tight caps switches level caps on – a Nuzlocke keeps them with its rules)
+  const patchSoloModes = ({ levelCaps, ...patch }) => {
+    if (levelCaps !== undefined) setNzRules((v) => ({ ...v, levelCaps }));
+    setLives((v) => ({ ...v, ...patch }));
+  };
+  // a SoulLink's rules – every one of them, the host's call for everyone (shared/hostrules.mjs); a new attempt starts
+  // with the old run's
+  const [slRules, setSlRules] = useState(() => soulLinkRulesFrom(from && runMode(from) === 'soullink' ? from.rules : null));
+  const patchSl = (patch) => setSlRules((v) => ({ ...v, ...patch }));
+  // rules loaded from a template, a joined lobby or the weekly challenge (templatebar.mjs TemplateBar): where they came
+  // from, what was skipped here – { source, template, raw, base, skipped, needsUpdate, honour, host, week, appVersion }
+  const [applied, setApplied] = useState(null);
   // another shiny rate for the game (Gen 3–5 originals, patched into every player's game – a restart keeps it)
   const [shinyRate, setShinyRate] = useState(from?.shiny?.rate || NORMAL_RATE);
   const [shinyTrainers, setShinyTrainers] = useState(!!from?.shiny?.trainers);
-  const [seedMode, setSeedMode] = useState(from?.randomizer?.sharedSeed ? 'shared' : 'separate');
+  // (a restart keeps the old run's seed model – sharedSeedOf: a run from before the flag by its seeds)
+  const [seedMode, setSeedMode] = useState(from && sharedSeedOf(from) ? 'shared' : 'separate');
   const [seeds, setSeeds] = useState(() => Object.fromEntries(ALL_SLOTS.map((s) => [s, randomSeed()])));
   const [names, setNames] = useState(() => (from ? namesFrom(from, status?.config?.playerName || '') : { p1: status?.config?.playerName || '', p2: '', p3: '', p4: '' }));
   const [buildFor, setBuildFor] = useState('all');
@@ -610,6 +681,9 @@ function NewRun({ gameId, hackId, patchPick, romPick, from, mode: sectionMode })
   const [result, setResult] = useState(null);
   const [progressId, setProgressId] = useState(null);
   const progress = useBuildProgress(progressId);
+  // the intro save kept for the picked game (server/lib/introsave.mjs) – the host's game starts from it unless unticked
+  const [intro, forgetIntro] = useIntroSave(rom ? `romId=${encodeURIComponent(rom.id)}${patchId ? `&patchId=${encodeURIComponent(patchId)}` : ''}` : null);
+  const [fromIntro, setFromIntro] = useState(true);
 
   useEffect(() => {
     if (!rom) return;
@@ -617,14 +691,25 @@ function NewRun({ gameId, hackId, patchPick, romPick, from, mode: sectionMode })
     setInspect(null);
     setError(null); // an error of the previous pick (e.g. a patch that didn't fit) doesn't apply to this one
     api.post('/api/rom/inspect', { romId: rom.id, patchId }).then((r) => {
-      // diagnostics: the game the randomizer's trial run stopped on, and where (a report then names the data it choked on)
-      // – the patch by what it is (its hack, its checksum), never by its id: a library id is the file's absolute path
-      if (r?.reason === 'randoCrash') diag('rando', { game: rom.gameId || null, code: rom.code || null, hack: rom.hackId || null, patch: patchDiag(patchesFor(rom).find((p) => p.id === patchId)), what: r.what || null, trace: r.trace || null });
+      // diagnostics: why this game can't be randomized (#78 – one message stood for several causes): the check ran out of
+      // time or memory, the randomizer couldn't read the game, or its trial run stopped (on what, and where – a report
+      // then names the data it choked on); and when the shiny check wasn't found. The patch by what it is (its hack, its
+      // checksum), never by its id: a library id is the file's absolute path
+      const i = r?.info;
+      const shinyOff = r?.shiny?.ok === false && ['code', 'hack'].includes(r.shiny.reason);
+      if (i?.unsupported || shinyOff) {
+        diag('rando', { type: 'inspect', game: rom.gameId || null, code: rom.code || null, romCode: i?.romCode || null, hack: rom.hackId || null,
+          patch: patchDiag(patchesFor(rom).find((p) => p.id === patchId)), reason: i?.unsupported ? i.reason || null : null, missingTool: i?.missingTool || null,
+          what: i?.what || null, trace: i?.trace || null, shiny: shinyOff ? r.shiny.reason : null });
+      }
       if (!off) setInspect(r);
     })
-      .catch((e) => { if (!off) { setInspect({ failed: true, info: { unsupported: true } }); setError(e.message); } });
+      .catch((e) => {
+        diag('rando', { type: 'inspect', game: rom.gameId || null, code: rom.code || null, patch: patchDiag(patchesFor(rom).find((p) => p.id === patchId)), failed: String(e.code || e.message || e).slice(0, 200) });
+        if (!off) { setInspect({ failed: true, info: { unsupported: true } }); setError(e.message); }
+      });
     return () => { off = true; };
-  }, [rom?.id, patchId]);
+  }, [rom?.id, patchId, recheck]);
 
   useEffect(() => {
     let off = false;
@@ -643,8 +728,11 @@ function NewRun({ gameId, hackId, patchPick, romPick, from, mode: sectionMode })
     setBasedOn(saved ? p.id : null);
   };
   const gen = inspect?.info?.generation || null;
-  const changedIn = (g) => g.fields.filter((f) => f.type !== 'head' && forGen(f, gen) && fieldActive(f, values)
-    && JSON.stringify(values[f.key] ?? DEFAULT_VALUES[f.key]) !== JSON.stringify(DEFAULT_VALUES[f.key])).length;
+  // what this game can't have (a ROM hack's own intro, tutors, shops – #43): greyed out at their default, built so
+  const locked = lockedOptions(inspect?.info);
+  const shown = valuesForGame(values, inspect?.info);
+  const changedIn = (g) => g.fields.filter((f) => f.type !== 'head' && forGen(f, gen) && fieldActive(f, shown)
+    && JSON.stringify(shown[f.key] ?? DEFAULT_VALUES[f.key]) !== JSON.stringify(DEFAULT_VALUES[f.key])).length;
 
   const game = rom ? gameById(rom.gameId) : null;
   const patch = patchesFor(rom).find((p) => p.id === patchId);
@@ -657,9 +745,24 @@ function NewRun({ gameId, hackId, patchPick, romPick, from, mode: sectionMode })
   const hackNoUpr = hack?.uprCompatible === 'no';
   const canRandomize = inspect && !inspect.info?.unsupported && !hackNoUpr;
   const ctr = inspect?.patched?.system === '3ds';
-  // the other title of the game's pair (HeartGold → SoulSilver): partners may play it in a run without randomizer or hack
+  // the other title of the game's pair (HeartGold → SoulSilver): partners may play it in any run without a ROM hack –
+  // randomized, they get the same settings in a world of their own
   const mate = !solo && game && !hack && !customHack && !patchId ? gameById(pairMate(game.variantOf || game.id)) : null;
-  const step = { who: 1, game: 2, randomizer: 3, rules: 4, build: 5 };
+  const step = { who: 1, game: 2, randomizer: 3, rules: 4, modes: 5, build: 6 };
+  const friends = friendData?.friends || [];
+  // "New SoulLink with Kim" (Friends): Kim plays the second seat
+  useEffect(() => {
+    const f = friendPick && friends.find((x) => x.user.id === friendPick);
+    if (f && !invited.p2 && !solo) {
+      setInvited((v) => ({ ...v, p2: f.user }));
+      setNames((n) => ({ ...n, p2: f.user.name.slice(0, 20) }));
+    }
+  }, [friendPick, friends.length]);
+  const pickFriend = (s, id) => {
+    const f = friends.find((x) => x.user.id === id)?.user || null;
+    setInvited((v) => ({ ...v, [s]: f }));
+    if (f) setNames((n) => ({ ...n, [s]: f.name.slice(0, 20) }));
+  };
   const seedSlots = solo || seedMode === 'shared' ? ['p1'] : slots;
   // a randomized 3DS game is rebuilt per world: how many games this computer builds, and their size
   const ctrGames = ctr && randomize && canRandomize ? (solo || buildFor !== 'all' ? 1 : seedMode === 'shared' ? 1 : count) : 0;
@@ -668,6 +771,68 @@ function NewRun({ gameId, hackId, patchPick, romPick, from, mode: sectionMode })
   // (a copy without the rewritten compares takes up to 1 in 257: a commoner custom rate stops there)
   const rateFits = shinyOk && !inspect.shiny.high && shinyNeedsHigh({ rate: shinyRate }) ? MIN_RATE_8BIT : shinyRate;
   const shiny = shinyOk ? cleanShiny({ rate: rateFits, trainers: shinyTrainers && inspect.shiny.trainers }) : null;
+
+  // ---- rule templates (Community Hub) ----
+  const runSystem = inspect?.patched?.system || rom?.system || null;
+  const runGameId = game?.variantOf || game?.id || null;
+  const canLink = !linkUnavailable({ system: runSystem, hackId: hack?.id, code: inspect?.patched?.header?.code ?? rom?.code, title: inspect?.patched?.header?.title ?? rom?.title });
+  /** The rules as they stand, one flat object (what a template saves and compares). */
+  const rulesNow = solo ? { ...nzRules, ...lives, typeHelp, startAtBalls } : slRules;
+  /** Load `raw` ({ keys, modes, app_version, mode }) into the rules – skipping what this game or run can't have. */
+  function loadRules(raw, meta) {
+    const r = applyTemplate(raw, {
+      mode, appVersion: meta.appVersion || null, gameId: runGameId, system: runSystem, hack: !!(hack || customHack || patchId),
+      link: solo ? undefined : canLink, raids: solo ? undefined : RAID_SYSTEMS.includes(runSystem), clock: runSystem ? hasClock(runSystem, familyOfGame(runGameId)) : undefined,
+      boss: game?.id ? bossModeAvailable(game.id, { hack: !!(hack || customHack || patchId) }) : undefined,
+    });
+    if (r.needsUpdate) {
+      setApplied({ ...meta, raw, needsUpdate: true, skipped: [] });
+      return;
+    }
+    const k = r.keys;
+    if (solo) {
+      // (the challenge modes sit with the lives – shared/modes.mjs withModeRules: Tight caps switches level caps on)
+      const fixed = withModeRules({ ...NUZLOCKE_RULES, ...MODE_DEFAULTS }, k, 'nuzlocke');
+      const nz = { ...NUZLOCKE_RULES };
+      for (const [key, v] of Object.entries(k)) if (!['lives', 'livesPool', 'typeHelp', 'startAtBalls', ...MODE_RULE_KEYS].includes(key)) nz[key] = v;
+      if (fixed.levelCaps && !nz.levelCaps) nz.levelCaps = fixed.levelCaps;
+      setNzRules(nz);
+      setLives({ lives: k.lives > 0 ? k.lives : 0, livesPool: k.livesPool === 'player' ? 'player' : 'shared', ...Object.fromEntries(MODE_RULE_KEYS.map((m) => [m, fixed[m]])) });
+      setTypeHelp(k.typeHelp !== false);
+      setStartAtBalls(typeof k.startAtBalls === 'boolean' ? k.startAtBalls : NEW_RUN_RULES.startAtBalls);
+    } else setSlRules(withModeRules(soulLinkDefaults(), k, 'soullink'));
+    setApplied({ ...meta, raw, base: { keys: k, modes: r.modes }, skipped: r.skipped, needsUpdate: false });
+  }
+  const changedFromTemplate = !!applied?.base && differsFrom(applied.base.keys, applied.base.modes, templateFromRules(rulesNow, [], { mode }).keys, []);
+  // the hub's prefill: loaded once; again when the game changes (what fits may change) as long as nothing was edited
+  useEffect(() => {
+    if (!prefill) return;
+    if (prefill.randomize) setRandomize(true);
+    loadRules({ keys: prefill.keys, modes: prefill.modes, app_version: prefill.appVersion, mode: prefill.source === 'template' ? null : mode }, {
+      source: prefill.source, template: prefill.template, host: prefill.host?.name || null, week: prefill.challengeWeek, honour: prefill.honour, lobbyChanged: prefill.changed, appVersion: null,
+    });
+  }, []);
+  useEffect(() => {
+    if (applied && !applied.needsUpdate && !changedFromTemplate) loadRules(applied.raw, applied);
+  }, [rom?.id, patchId, runSystem]);
+  /** "Load template" picked one. */
+  const onTemplate = (tpl, appVersion) => {
+    loadRules({ keys: tpl.keys, modes: tpl.modes, app_version: tpl.app_version, mode: tpl.mode === 'any' ? null : tpl.mode }, {
+      source: 'template', template: { id: tpl.id, name: tpl.name, version: tpl.version }, appVersion: appVersion || null, local: !!tpl.local,
+    });
+  };
+  // the game the hub asked for isn't in the library: said, the wizard still works with another one
+  const wantedGame = prefill?.gameId || null;
+  const haveWanted = !wantedGame || (library?.roms || []).some((r) => (gameById(r.gameId)?.variantOf || r.gameId) === wantedGame || r.hackId === wantedGame)
+    || (library?.patches || []).some((p) => p.hackId === wantedGame);
+
+  /** After the build: which template and weekly challenge the run started from (posted with it when it ends). */
+  function noteHubRun(runId) {
+    const tplRef = applied && !applied.needsUpdate && applied.template ? applied.template : null;
+    if (!tplRef && !prefill?.challengeWeek) return;
+    api.post('/api/account/hub/run-meta', { runId, template: tplRef ? { ...tplRef, changed: changedFromTemplate || !!applied.lobbyChanged } : null, challengeWeek: prefill?.challengeWeek || null }).catch(() => {});
+    if (tplRef && !applied.local && acct.session?.signedIn && !String(tplRef.id).startsWith('l-')) useTemplate(tplRef.id).catch(() => {});
+  }
 
   async function build() {
     setBusy(true);
@@ -679,16 +844,18 @@ function NewRun({ gameId, hackId, patchPick, romPick, from, mode: sectionMode })
     try {
       const res = await api.post('/api/runs/build', {
         // buildValues: drop what this generation lacks – stored in the run, so the other players build the same
-        romId: rom.id, patchId, values: buildValues(values, gen), randomize: randomize && canRandomize, mode, progressId: pid,
+        romId: rom.id, patchId, values: buildValues(valuesForGame(values, inspect?.info), gen), randomize: randomize && canRandomize, mode, progressId: pid,
         seeds: Object.fromEntries(slots.map((s) => [s, seeds[seedSlots.includes(s) ? s : 'p1']])), sharedSeed: !solo && seedMode === 'shared',
         players, buildFor: solo || buildFor === 'all' ? slots : ['p1'],
         gameId: game?.variantOf || game?.id || null, gameTitle: hack?.name || customHack || (game ? gameTitle(game) : rom.title), hackId: hack?.id || null,
         hackName: !hack && customHack ? customHack : undefined,
         name: numberedName(defaultRunName(players, mode), status?.runs),
-        rules: { ...(solo ? nzRules : from && runMode(from) === 'soullink' ? from.rules || {} : {}), ...lives, typeHelp },
+        rules: solo ? { ...nzRules, ...lives, typeHelp, startAtBalls } : slRules,
         shiny,
+        ...(intro && fromIntro ? { introSave: true, introSlot: 'p1' } : {}),
       });
       setLog(res.log);
+      noteHubRun(res.manifest.id);
       await reloadStatus();
       setRunId(res.manifest.id);
       setMe('p1', res.manifest.id);
@@ -713,11 +880,11 @@ function NewRun({ gameId, hackId, patchPick, romPick, from, mode: sectionMode })
     return html`<div class="stack-l">
       <div class="topbar"><h1>${soloDone ? t('new.doneSolo', 'Your Nuzlocke is ready') : t('new.done', 'Your SoulLink is ready')}</h1></div>
       ${soloDone ? html`<section class="panel stack"><p class="muted">${t('new.doneSoloText', 'Your game is built. Start playing – the app files your catches and deaths live, and the board keeps the score.')}</p></section>`
-        : html`<section class="panel stack invite-panel"><${InviteBody} manifest=${result} /></section>`}
+        : html`<section class="panel stack invite-panel"><${InviteBody} manifest=${result} autoFriends=${slotsOf(result).map((s) => invited[s]).filter(Boolean)} /></section>`}
       ${from && !soloDone && html`<p class="warning info">${t('new.restartInviteHint', 'This is a new run – the invite of “{old}” doesn’t work for it. Send the new one.', { old: from.name })}</p>`}
       <div class="row">
         <button class=${`btn ${soloDone ? 'primary big' : ''}`} onClick=${() => navigate('play', { run: result.id })}><${Icon} name="play" size=${16} />${t('new.playNow', 'Start playing')}</button>
-        <button class="btn ghost" onClick=${() => navigate(runMode(result), { run: result.id })}>${soloDone ? t('new.toBoardRun', 'Open the board') : t('new.toBoard', 'Open SoulLink board')}</button>
+        <button class="btn ghost" onClick=${() => navigate(runSection(result), { run: result.id })}>${soloDone ? t('new.toBoardRun', 'Open the board') : t('new.toBoard', 'Open SoulLink board')}</button>
       </div>
     </div>`;
   }
@@ -732,6 +899,7 @@ function NewRun({ gameId, hackId, patchPick, romPick, from, mode: sectionMode })
       ? t('new.restartTextSolo', 'Same game, ROM hack, randomizer settings and rules as “{old}” – but a new seed, so a new world.', { old: from.name })
       : t('new.restartTextAll', 'Same game, ROM hack, randomizer settings and players as “{old}” – but new seeds, so new worlds. Afterwards {names} need the new invite.', { old: from.name, names: others.join(', ') || t('common.partner', 'Partner') })}</p>`}
     ${error && html`<div class="warning error" role="alert">${error}</div>`}
+    ${!haveWanted && html`<p class="warning info">${t('tpl.gameMissing', '{game} isn’t in your library yet – add it (Library) to play this run as planned. Until then you can pick another game.', { game: prefill.game || wantedGame })}</p>`}
 
     <section class="panel stack">
       <h2>${solo ? t('new.stepYou', '{n} · You', { n: step.who }) : t('new.stepWho', '{n} · Who plays', { n: step.who })}</h2>
@@ -740,8 +908,16 @@ function NewRun({ gameId, hackId, patchPick, romPick, from, mode: sectionMode })
         ${slots.map((s, i) => html`<label class="field" key=${s}><span class="who-label">${!solo && html`<span class="who-mark" style=${`color:var(--${s})`} aria-hidden="true"><${Icon} name="user" size=${13} /></span>`}${i === 0 ? (solo ? t('code.yourName', 'Your name') : t('new.you', 'You'))
           : count === 2 ? t('new.partner', 'Your partner') : t('new.playerN', 'Player {n}', { n: i + 1 })}</span>
           <input type="text" value=${names[s]} maxLength="20" placeholder=${t('new.playerN', 'Player {n}', { n: i + 1 })}
-            onInput=${(e) => setNames({ ...names, [s]: e.target.value })} /></label>`)}
+            onInput=${(e) => setNames({ ...names, [s]: e.target.value })} />
+          ${i > 0 && friends.length > 0 && html`<select class="who-friend small" aria-label=${t('new.friendFor', 'A souldew friend for this seat')} value=${invited[s]?.id || ''}
+            onChange=${(e) => pickFriend(s, e.target.value)}>
+            <option value="">${t('new.noFriend', 'Not a souldew friend')}</option>
+            ${friends.filter((f) => f.user.id === invited[s]?.id || !Object.values(invited).some((x) => x?.id === f.user.id)).map((f) => html`<option value=${f.user.id}>${t('new.inviteFriendOpt', 'Invite {name}', { name: f.user.name })}</option>`)}</select>`}</label>`)}
       </div>
+      ${!solo && Object.values(invited).some(Boolean) && html`<p class="small muted">${t('new.friendsInvited', 'Your friends get the invite in souldew as soon as the run is built.')}</p>`}
+      ${!solo && !from && !Object.values(invited).some(Boolean) && html`<${FindPartnerLink} game=${hack?.name || customHack || (game ? gameTitle(game) : rom?.title || '')}
+        gameId=${hack?.id || runGameId} partners=${count - 1} mode="soullink"
+        rules=${[randomize && canRandomize ? t('hub.fp.randomized', 'Randomized') : null, ...rulesSummary(templateFromRules(slRules, [], { mode }).keys, [], t)].filter(Boolean).join(', ')} />`}
     </section>
 
     <section class="panel stack">
@@ -761,6 +937,12 @@ function NewRun({ gameId, hackId, patchPick, romPick, from, mode: sectionMode })
       <p class="small muted">${!inspect ? t('new.checking', 'Checking the game …')
         : inspect.failed ? t('new.checkFailed', 'This combination of game and ROM hack doesn’t work – see the message above.')
         : inspect.info?.missingTool === 'java' && IS_IOS ? t('new.noRandomizerIos', 'The randomizer needs Java, which iPhones and iPads don’t have – your run uses the game as it is.')
+        // (a hack with a randomizer of its own – Pokémon Quetzal: its new-game options)
+        : hackNoUpr && hack?.ownRandomizer ? t('new.ownRandomizer', 'souldew can’t randomize {hack} – but the hack has a randomizer of its own: switch it on in the game’s options when you start a new game.', { hack: hack.name })
+        // (a hack the randomizer doesn't know – Boundless Black 2, Unbound …: said by its name, before anything about Java)
+        : hackNoUpr ? (solo ? t('new.hackNoRandoSolo', '{hack} can’t be randomized – souldew’s randomizer only knows the original games’ data. You can still play the Nuzlocke without it.', { hack: hack.name })
+          : t('new.hackNoRando', '{hack} can’t be randomized – souldew’s randomizer only knows the original games’ data. You can still play a regular SoulLink.', { hack: hack.name }))
+        : inspect.info?.missingTool === 'javaCrash' ? javaCrashText(solo ? t('new.javaCrashSolo', 'You can still play the Nuzlocke without the randomizer.') : t('new.javaCrashLink', 'You can still play a regular SoulLink.'))
         : inspect.info?.missingTool === 'java' ? (solo ? t('new.noJavaSolo', 'Java wasn’t found, so the randomizer can’t run. Install Java (e.g. Temurin 21 from adoptium.net) and restart the app – or play the Nuzlocke without the randomizer.')
           : t('new.noJava', 'Java wasn’t found, so the randomizer can’t run. Install Java (e.g. Temurin 21 from adoptium.net) and restart the app – or play a regular SoulLink.'))
         : inspect.info?.missingTool === 'upr' ? (solo ? t('new.noUprSolo', 'The randomizer (Universal Pokémon Randomizer ZX) is missing – you can still play the Nuzlocke without it.')
@@ -769,12 +951,21 @@ function NewRun({ gameId, hackId, patchPick, romPick, from, mode: sectionMode })
         : inspect.info?.reason === 'compressed' ? t('new.ctrCompressed', 'Compressed 3DS files (.zcci, .zcxi) can’t be randomized – add the uncompressed game file (.3ds, .cci or .cxi).')
         : inspect.info?.reason === 'randoCrash' ? (solo ? t('new.randoCrashSolo', 'The randomizer can’t build this game – its data isn’t where the randomizer expects it, as in some ROM hacks and releases. You can still play the Nuzlocke without the randomizer.')
           : t('new.randoCrash', 'The randomizer can’t build this game – its data isn’t where the randomizer expects it, as in some ROM hacks and releases. You can still play a regular SoulLink.'))
+        // (the check itself didn't finish: it may work the next time – "Check again" right under it)
+        : inspect.info?.reason === 'timeout' && !hackNoUpr ? t('new.checkTimeout', 'Checking the game for the randomizer took too long – this computer may just have been busy. Check again; closing other programs helps.')
+        : inspect.info?.reason === 'memory' && !hackNoUpr ? t('new.checkMemory', 'The randomizer ran out of memory while checking the game. Close other programs and check again.')
+        : inspect.info?.reason === 'unreadable' && !hackNoUpr ? (solo ? t('new.unreadableSolo', 'The randomizer can’t read this copy of the game – a release or language it doesn’t know, or a changed or damaged file. You can still play the Nuzlocke without the randomizer.')
+          : t('new.unreadable', 'The randomizer can’t read this copy of the game – a release or language it doesn’t know, or a changed or damaged file. You can still play a regular SoulLink.'))
         : inspect.info?.unsupported || hackNoUpr ? (solo ? t('new.noRandomizerSolo', 'This game can’t be randomized – you can still play the Nuzlocke without the randomizer.')
           : t('new.noRandomizer', 'This game can’t be randomized – you can still play a regular SoulLink.'))
-        : t('new.ok', '{n} Pokémon · randomizer supported', { n: inspect.info.pokemonCount })}${inspect && inspect.info && inspect.info.staticsSupported === false ? ` · ${t('new.noStatics', 'gifts & legendaries stay as in the hack')}` : ''}</p>
-      ${mate && inspect && html`<p class="small muted">${randomize && canRandomize
-        ? t('new.pairRandom', 'With the randomizer everyone needs {game}. Without it, your partners could also play {mate}.', { game: gameTitle(game), mate: gameTitle(mate) })
-        : html`<span class="chip ok">${t('new.pairChip', 'Both editions')}</span> ${t('new.pairOk', 'Your partners may also play {mate} – in a run without randomizer or ROM hack, both editions work.', { mate: gameTitle(mate) })}`}</p>`}
+        : t('new.ok', '{n} Pokémon · randomizer supported', { n: inspect.info.pokemonCount })}${inspect && inspect.info && inspect.info.staticsSupported === false ? ` · ${t('new.noStatics', 'gifts & legendaries stay as in the hack')}` : ''}${inspect?.info?.startersSupported === false ? ` · ${t('new.noStarters', 'starters stay as in the hack')}` : ''}</p>
+      ${(inspect?.info?.reason === 'timeout' || inspect?.info?.reason === 'memory') && !hackNoUpr && html`<div class="row"><button class="btn small" onClick=${() => setRecheck((n) => n + 1)}>
+        <${Icon} name="reset" size=${14} />${t('new.checkAgain', 'Check again')}</button></div>`}
+      ${mate && inspect && html`<p class="small muted">${randomize && canRandomize && seedMode === 'shared'
+        ? t('new.pairSameWorld', 'With the same world for everyone, everyone needs {game} – your partners can’t play {mate}.', { game: gameTitle(game), mate: gameTitle(mate) })
+        : html`<span class="chip ok">${t('new.pairChip', 'Both editions')}</span> ${randomize && canRandomize
+          ? t('new.pairRandom', 'Your partners may also play {mate} – with your randomizer settings, in a world of their own.', { mate: gameTitle(mate) })
+          : t('new.pairOk', 'Your partners may also play {mate} – both editions work.', { mate: gameTitle(mate) })}`}</p>`}
       ${inspect && !inspect.failed && html`<${ShinyOption} support=${inspect.shiny} gen=${inspect.info?.generation} solo=${solo} hack=${!!(patch || hack || customHack)}
         rate=${shinyOk ? rateFits : NORMAL_RATE} trainers=${shinyTrainers} onRate=${setShinyRate} onTrainers=${setShinyTrainers} />`}
     </section>
@@ -795,12 +986,14 @@ function NewRun({ gameId, hackId, patchPick, romPick, from, mode: sectionMode })
         ${!solo && html`<div class="seg">
           <button class=${seedMode === 'separate' ? 'on' : ''} aria-pressed=${seedMode === 'separate'} onClick=${() => setSeedMode('separate')}>${t('new.ownWorld', 'Each player gets their own world')}</button>
           <button class=${seedMode === 'shared' ? 'on' : ''} aria-pressed=${seedMode === 'shared'} onClick=${() => setSeedMode('shared')}>${count > 2 ? t('new.sameWorldAll', 'Same world for everyone') : t('new.sameWorld', 'Same world for both')}</button>
-        </div>`}
+        </div>
+        <p class="small muted">${seedMode === 'shared' ? t('new.sameWorldHint', 'Everyone gets the very same randomized game – for fair races.')
+          : t('new.ownWorldHint', 'Same settings for everyone, but each player’s randomized game is their own.')}</p>`}
         <details class="group"><summary>${t('new.advanced', 'Advanced settings')}</summary>
           <div class="stack" style="padding:4px 0 6px">
             ${rnd.groups.filter((g) => g.fields.some((f) => f.type !== 'head' && forGen(f, gen))).map((g) => html`<details class="group">
               <summary>${g.title}${changedIn(g) > 0 && html`<span class="faint small">${t('new.changedCount', '{n} changed', { n: changedIn(g) })}</span>`}</summary><div class="group-body">
-              ${g.fields.filter((f) => forGen(f, gen)).map((f) => html`<${Field} f=${f} gen=${gen} values=${values} value=${values[f.key] ?? DEFAULT_VALUES[f.key]} disabled=${g.id === 'statics' && inspect?.info?.staticsSupported === false}
+              ${g.fields.filter((f) => forGen(f, gen)).map((f) => html`<${Field} f=${f} gen=${gen} values=${shown} value=${shown[f.key] ?? DEFAULT_VALUES[f.key]} disabled=${g.id === 'statics' && inspect?.info?.staticsSupported === false} locked=${locked.get(f.key) || null}
                 onChange=${(v) => { setValues({ ...values, [f.key]: v }); setPresetId('custom'); }} />`)}
             </div></details>`)}
             <details class="group"><summary>${t('new.tweaks', 'Game tweaks')}</summary><div class="group-body">
@@ -826,12 +1019,32 @@ function NewRun({ gameId, hackId, patchPick, romPick, from, mode: sectionMode })
 
     <section class="panel stack">
       <h2>${t('new.stepRules', '{n} · Rules', { n: step.rules })}</h2>
+      <${TemplateBar} mode=${mode} applied=${applied} current=${rulesNow} game=${hack?.name || customHack || (game ? gameTitle(game) : '')} gameId=${hack?.id || runGameId}
+        onLoad=${onTemplate} onClear=${() => setApplied(null)} />
       ${solo ? html`<p class="small muted">${t('new.rulesHint', 'You can change them later on the board (Rules tab).')}</p>
-        <${NuzlockeRules} variant="wizard" value=${nzRules} onChange=${(patch) => setNzRules((v) => ({ ...v, ...patch }))} />`
-        : html`<p class="small muted">${count > 2 ? t('new.rulesHintGroup', 'Type rule, dupes clause, level caps and the rest are set together on the board (Rules tab). This one is yours as the host – it applies to everyone, and only you can change it later.')
-          : t('new.rulesHintLink', 'Type rule, dupes clause, level caps and the rest are set together on the board (Rules tab). This one is yours as the host – it applies to both of you, and only you can change it later.')}</p>`}
-      <div class=${solo ? 'rule-sep' : ''}><${TypeHelpRule} value=${typeHelp} solo=${solo} onChange=${setTypeHelp} /></div>
-      <div class="rule-sep"><${LivesRule} variant="wizard" value=${lives.lives} pool=${lives.livesPool} players=${solo ? 1 : count} onChange=${(patch) => setLives((v) => ({ ...v, ...patch }))} /></div>
+        <${NuzlockeRules} variant="wizard" value=${nzRules} onChange=${(patch) => setNzRules((v) => ({ ...v, ...patch }))} />
+        <div class="rule-sep"><${BallsRule} value=${startAtBalls} players=${1} onChange=${setStartAtBalls} /></div>
+        <div class="rule-sep"><${TypeHelpRule} value=${typeHelp} solo=${true} onChange=${setTypeHelp} /></div>`
+        : html`<p class="small muted">${count > 2 ? t('new.rulesHostGroup', 'You’re the host: these rules apply to all of you, and only you can change them later (board › Rules). Every change shows up in the log for everyone.')
+          : t('new.rulesHost', 'You’re the host: these rules apply to both of you, and only you can change them later (board › Rules). Every change shows up in the log for both of you.')}</p>
+        <${SoulLinkRules} variant="wizard" value=${slRules} onChange=${patchSl} players=${count} />
+        ${!linkUnavailable({ system: inspect?.patched?.system || rom?.system, hackId: hack?.id, code: inspect?.patched?.header?.code ?? rom?.code, title: inspect?.patched?.header?.title ?? rom?.title }) && html`<div class="rule-sep"><${LinkRules} value=${slRules} onChange=${patchSl} /></div>`}
+        ${RAID_SYSTEMS.includes(inspect?.patched?.system || rom?.system) && html`<div class="rule-sep"><${RaidRules} value=${slRules} onChange=${patchSl} /></div>`}
+        <div class="rule-sep"><${GiftRule} value=${slRules} onChange=${patchSl} /></div>
+        <div class="rule-sep"><${BallsRule} value=${slRules.startAtBalls} players=${count} onChange=${(v) => patchSl({ startAtBalls: v })} /></div>
+        <div class="rule-sep"><${TypeHelpRule} value=${slRules.typeHelp} onChange=${(v) => patchSl({ typeHelp: v })} /></div>
+        <div class="rule-sep stack-s"><b class="small">${t('rules.auto', 'Automatic')}</b><${SoulLinkAuto} value=${slRules} onChange=${patchSl} players=${count} /></div>`}
+    </section>
+
+    <section class="panel stack">
+      <${ChallengeModes} title=${html`<h2>${t('new.stepModes', '{n} · Challenge modes', { n: step.modes })}</h2>`}
+        intro=${solo ? t('new.modesHintSolo', 'Optional twists on top of the rules. You can change them later on the board (Rules tab).')
+          : count > 2 ? t('new.modesHintGroup', 'Optional twists on top of the rules. You set them for everyone – the others see them before joining, and only you can change them later.')
+            : names.p2.trim() ? t('new.modesHint', 'Optional twists on top of the rules. You set them for everyone – {name} sees them before joining, and only you can change them later.', { name: names.p2.trim() })
+              : t('new.modesHintAnon', 'Optional twists on top of the rules. You set them for everyone – your partner sees them before joining, and only you can change them later.')}
+        mode=${solo ? 'nuzlocke' : 'soullink'} players=${solo ? 1 : count} partner=${count === 2 ? names.p2.trim() : ''}
+        gameId=${game?.id || null} hack=${!!(hack || customHack || patchId)}
+        value=${solo ? { ...nzRules, ...lives } : slRules} onChange=${solo ? patchSoloModes : patchSl} />
     </section>
 
     <section class="panel stack">
@@ -839,6 +1052,7 @@ function NewRun({ gameId, hackId, patchPick, romPick, from, mode: sectionMode })
       ${!solo && html`<div class="row small"><span class="muted">${t('new.buildFor', 'Build games for')}</span>
         <div class="seg" role="group" aria-label=${t('new.buildFor', 'Build games for')}><button class=${buildFor === 'all' ? 'on' : ''} aria-pressed=${buildFor === 'all'} onClick=${() => setBuildFor('all')}>${count > 2 ? t('new.forAll', 'All of us') : t('new.forBoth', 'Both of us')}</button>
           <button class=${buildFor === 'me' ? 'on' : ''} aria-pressed=${buildFor === 'me'} onClick=${() => setBuildFor('me')}>${t('new.forMe', 'Only me')}</button></div></div>`}
+      <${IntroSaveOption} intro=${intro} forget=${forgetIntro} on=${fromIntro} onChange=${setFromIntro} disabled=${busy} />
       ${ctrGames > 1 && html`<p class="small muted">${t('new.ctrGames', 'This builds {n} 3DS games on this computer{size}. “Only me” builds just yours – the others build their own.', { n: ctrGames, size: ctrGb ? ` (≈ ${(ctrGames * Number(ctrGb)).toFixed(1)} GB)` : '' })}</p>`}
       <div class="row">
         <button class="btn primary big" disabled=${busy || !inspect || inspect.failed} onClick=${build}><${Icon} name=${solo ? 'play' : 'link'} size=${16} />${busy ? t('new.building', 'Building …')
@@ -871,7 +1085,16 @@ function InviteDrop({ onText }) {
 }
 
 function JoinRun() {
-  const { manifest, reloadStatus, setRunId, setMe, toast, library, navigate, reloadManifest, status, doc } = useApp();
+  const { manifest, reloadStatus, setRunId, setMe, toast, library, navigate, reloadManifest, status, doc, route } = useApp();
+  // a friend's invite (souldew account): accepted here, its code goes into the join flow below
+  const inviteId = route.params.invite || null;
+  const [friendInvite, setFriendInvite] = useState(null);
+  useEffect(() => {
+    if (!inviteId) return;
+    setFriendInvite(null);
+    acceptInvite(inviteId).then((inv) => setFriendInvite(inv?.code ? inv : { error: t('join.inviteGone', 'This invite has no code any more – ask for a new one.') }),
+      (e) => setFriendInvite({ error: e.message }));
+  }, [inviteId]);
   const [pack, setPack] = useState(manifest?.imported && !Object.keys(manifest.outputs || {}).length ? manifest : null);
   // a restart offer already knows our slot – stored for the new run (RestartOffer: setMe), read from there: the app's
   // `me` is still the default p1 while a reload brings the run back (the host's seat – their name overwritten)
@@ -888,8 +1111,8 @@ function JoinRun() {
     }
   }, [manifest?.id]);
   const slots = pack ? slotsOf(pack) : [];
-  // Without a hint (invite file) the host is taken to be P1 – the first free player after them is us.
-  const mine = slots.includes(slot) ? slot : suggestSlot(pack?.players, ['p1']) || slots[0] || 'p1';
+  // Without a hint (invite file) the host's seat is taken (P1 in older invites) – the first free player after them is us.
+  const mine = slots.includes(slot) ? slot : suggestSlot(pack?.players, [hostSlotOf(pack)]) || slots[0] || 'p1';
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const [log, setLog] = useState([]);
@@ -899,7 +1122,13 @@ function JoinRun() {
   // (by CRC32 – a 3DS game, which has none, by its game: never just the first 3DS file of the library)
   const cat = catalog();
   const rootOf = (id) => cat.games.find((g) => g.id === id)?.variantOf || id;
-  const rom = pack ? baseRomsFor(pack, library?.roms, rootOf)[0] : undefined;
+  // every library ROM this run can be joined with – the exact release first, then other releases and the pair's other
+  // title (HeartGold for a SoulSilver run). With both editions at hand the player picks one (one per edition).
+  const candidates = pack ? baseRomsFor(pack, library?.roms, rootOf) : [];
+  const editions = [];
+  for (const r of candidates) if (r.gameId && !editions.some((e) => rootOf(e.gameId) === rootOf(r.gameId))) editions.push(r);
+  const [pickedRomId, setPickedRomId] = useState(null);
+  const rom = candidates.find((r) => r.id === pickedRomId) || candidates[0];
   // The release behind a CRC32, e.g. "Pokemon - Platinum Version (USA) (Rev 1)" – for messages a person can act on.
   const releaseOf = (crc) => {
     const c = String(crc || '').toUpperCase();
@@ -907,16 +1136,21 @@ function JoinRun() {
     return null;
   };
   const otherRelease = rom && baseCrc && String(rom.crc || '').toUpperCase() !== String(baseCrc).toUpperCase();
-  // the other title of the run's pair (SoulSilver for a HeartGold run, shared/pair-titles.mjs): { host, yours } when
-  // that's the game we join with – fine on a plain run, every player catches in their own game
+  // the other title of the run's pair (SoulSilver for a HeartGold run, shared/pair-titles.mjs): { host, yours, randomized }
+  // when that's the game we join with – every player catches in their own game; a randomized run builds ours from our
+  // own edition with the host's settings and our seat's seed (a world of our own)
   const pair = pack && rom ? pairJoin(pack, rom, rootOf) : null;
   const titleOf = (id) => (gameById(id) ? gameTitle(gameById(id)) : id);
   const hostRoot = pack?.game?.id ? rootOf(pack.game.id) : null;
   const mateId = hostRoot ? pairMate(hostRoot) : null;
   // own copies of this game in another release (shown when the run needs the exact one) – and of the pair's other title
+  // (which never fits a ROM hack)
   const ownReleases = pack && needsIdenticalRom(pack) ? (library?.roms || []).filter((r) => !r.hackId && !r.customHack && r.gameId && rootOf(r.gameId) === pack.game?.id) : [];
-  const ownMate = pack && mateId && needsIdenticalRom(pack) && (library?.roms || []).some((r) => !r.hackId && !r.customHack && r.gameId && rootOf(r.gameId) === mateId);
+  const ownMate = pack && mateId && (isHackRun(pack) || (!!pack.randomizer?.enabled && !ownWorldJoin(pack))) && (library?.roms || []).some((r) => !r.hackId && !r.customHack && r.gameId && rootOf(r.gameId) === mateId);
   const patch = pack?.patch ? library?.patches?.find((p) => p.sha1 === pack.patch.sha1) || (baseCrc && library?.patches?.find((p) => p.expectedCrc === baseCrc)) : null;
+  // our own intro save for this game (server/lib/introsave.mjs) – nothing of it comes with the invite
+  const [intro, forgetIntro] = useIntroSave(rom ? `romId=${encodeURIComponent(rom.id)}${patch ? `&patchId=${encodeURIComponent(patch.id)}` : ''}` : null);
+  const [fromIntro, setFromIntro] = useState(true);
 
   // seat: the host's hint with a code invite – { slot, taken } (see JoinCode); none with an invite file
   const load = async (text, seat = null) => {
@@ -924,7 +1158,7 @@ function JoinRun() {
     try {
       const m = await api.post('/api/runs/import', { pack: JSON.parse(String(text).replace(/^\uFEFF/, '').trim()) }); // an editor may have added a BOM
       const s = runMode(m) === 'nuzlocke' ? 'p1'
-        : seat?.slot ?? suggestSlot(m.players, seat ? seat.taken || [] : ['p1'], status?.config?.playerName) ?? slotsOf(m).at(-1);
+        : seat?.slot ?? suggestSlot(m.players, seat ? seat.taken || [] : [hostSlotOf(m)], status?.config?.playerName) ?? slotsOf(m).at(-1);
       await reloadStatus();
       setRunId(m.id);
       setMe(s, m.id);
@@ -948,20 +1182,28 @@ function JoinRun() {
     try {
       const res = await api.post('/api/runs/build', {
         progressId: pid, runId: pack.id, romId: rom.id, patchId: patch?.id || null, values: pack.randomizer.values, randomize: pack.randomizer.enabled,
-        seeds: pack.randomizer.seeds, sharedSeed: pack.randomizer.sharedSeed, players: withMyName(), buildFor: [mine], name: pack.name, mode: runMode(pack),
+        seeds: pack.randomizer.seeds, sharedSeed: pack.randomizer.sharedSeed, players: withMyName(), name: pack.name, mode: runMode(pack),
+        // GB / GBA: every player's game too (a few MB) – a link session (trades, battles) runs every seat here, from
+        // byte-identical games (docs/MULTIPLAYER.md); not with the pair's other title, nor DS/3DS (large, no link yet)
+        // (nor from another release of a randomized run: the others' worlds are built from the host's release)
+        buildFor: !pair && !(otherRelease && pack.randomizer?.enabled) && ['gba', 'gb', 'gbc'].includes(pack.game?.system) && slots.length > 1 ? [mine, ...slots.filter((s) => s !== mine)] : [mine],
         // with the pair's other title our run is built for the game we play (live tracking, cover, trophies)
         expectedOutputs: pack.expectedOutputs, rules: pack.rules, gameId: joinGameId(pack, rom, rootOf), hackId: pack.game?.hackId, hackName: pack.game?.hackName || undefined,
         // same file name as the host's ("Robin – Silberne Edition Randomized.gbc", not the raw header title; a hack –
         // also a pre-patched one without a patch file – by its name, as the host's wizard does); our own title on a pair join
         gameTitle: pack.patch?.name || hackById(pack.game?.hackId)?.name || pack.game?.hackName || (pair ? titleOf(pair.yours) : gameById(pack.game?.id) ? gameTitle(gameById(pack.game.id)) : undefined),
+        ...(intro && fromIntro ? { introSave: true, introSlot: mine } : {}),
       });
       setLog(res.log);
       setMe(mine, pack.id);
       // The shared doc still has the host's name for this seat. Ours goes in as the newest write, so the sync hands
       // it to everyone – right away when the run's doc is open, else once it opens (app.mjs).
+      // With the pair's other title, the game we play goes along: the others' own build of our seat (from their edition)
+      // isn't our game – their spoiler view says so.
       const name = myName.trim();
-      if (name && doc?.runId === pack.id) doc.set(`player:${mine}`, { ...(doc.get(`player:${mine}`) || {}), name });
-      else if (name) try { localStorage.setItem(`sl-joinname-${pack.id}`, JSON.stringify({ slot: mine, name })); } catch {}
+      const game = pair ? pair.yours : null;
+      if ((name || game) && doc?.runId === pack.id) doc.set(`player:${mine}`, { ...(doc.get(`player:${mine}`) || {}), ...(name ? { name } : {}), ...(game ? { game } : {}) });
+      else if (name || game) try { localStorage.setItem(`sl-joinname-${pack.id}`, JSON.stringify({ slot: mine, name, game })); } catch {}
       await reloadStatus();
       await reloadManifest(pack.id);
       toast({ kind: 'ok', title: t('join.ready', 'You’re in!'), text: t('join.readyText', 'Your game is built – have fun.') });
@@ -973,30 +1215,62 @@ function JoinRun() {
     setBusy(false);
   };
 
+  // Play together: the joining player's own game, any linkable one (views/playtogether.mjs) – then the same as a build
+  const togetherJoined = async (seat) => {
+    setMe(seat, pack.id);
+    const name = myName.trim();
+    if (name && doc?.runId === pack.id) doc.set(`player:${seat}`, { ...(doc.get(`player:${seat}`) || {}), name });
+    else if (name) try { localStorage.setItem(`sl-joinname-${pack.id}`, JSON.stringify({ slot: seat, name })); } catch {}
+    await reloadStatus();
+    await reloadManifest(pack.id);
+    toast({ kind: 'ok', title: t('join.ready', 'You’re in!'), text: t('pt.joinedText', 'Your game is ready – have fun together.') });
+    navigate('soullink', { run: pack.id });
+  };
+  const together = !!pack && runMode(pack) === 'together';
+
   return html`<div class="stack-l">
-    <div class="topbar"><h1>${t('join.title', 'Join a SoulLink')}</h1>
+    <div class="topbar"><h1>${together ? t('pt.joinTitle', 'Join Play together') : t('join.title', 'Join a SoulLink')}</h1>
       <button class="btn small ghost" onClick=${() => navigate('soullink', { new: '' })}>${t('join.hostInstead', 'No invite? Host one yourself')}</button></div>
-    <p class="muted">${t('join.introAny', 'Somebody created the run. Enter the code they give you – the app fetches the invite, builds the same game from your own copy and connects you.')}</p>
+    <p class="muted">${together ? t('pt.joinIntro', 'Pick the game you want to play – your own, with its save. Then the app connects you with the others.')
+      : inviteId ? t('join.introFriend', 'A friend invited you. Once they let you in, the app fetches the run, builds the same game from your own copy and connects you.')
+      : t('join.introAny', 'Somebody created the run. Enter the code they give you – the app fetches the invite, builds the same game from your own copy and connects you.')}</p>
     ${error && html`<div class="warning error" role="alert">${error}</div>`}
     <section class="panel stack">
-      <h2>${pack ? t('join.step1', '1 · Open the invite') : t('join.step1Code', '1 · Enter the invite code')}</h2>
-      ${pack ? html`<p class="note">${t('join.loaded', 'Invite from {name}: {run}', { name: pack.players?.p1?.name || 'P1',
+      <h2>${pack ? t('join.step1', '1 · Open the invite') : inviteId ? t('join.step1Friend', '1 · Your invite') : t('join.step1Code', '1 · Enter the invite code')}</h2>
+      ${pack ? html`<p class="note">${t('join.loaded', 'Invite from {name}: {run}', { name: pack.players?.[hostSlotOf(pack)]?.name || hostSlotOf(pack).toUpperCase(),
           run: runMode(pack) === 'nuzlocke' ? t('runs.modeSolo', 'Solo Nuzlocke')
-            : t('join.loadedLink', 'SoulLink with {n} players ({names})', { n: slots.length, names: joinNames(slots.map((s) => pack.players?.[s]?.name || s.toUpperCase())) }) })}</p>`
-        : html`<${JoinCode} onPack=${(p, seat) => load(JSON.stringify(p), seat)} />
+            : together ? t('pt.loaded', 'Play together with {n} players ({names}) – no challenge rules, everyone plays their own game', { n: slots.length, names: joinNames(slots.map((s) => pack.players?.[s]?.name || s.toUpperCase())) })
+            : t('join.loadedLink', 'SoulLink with {n} players ({names})', { n: slots.length, names: joinNames(slots.map((s) => pack.players?.[s]?.name || s.toUpperCase())) }) })}</p>
+        ${runMode(pack) === 'soullink' && html`<div class="stack-s join-rules"><b class="small">${t('join.rules', 'The rules of this run')}</b>
+          <${RulesSummary} rules=${rulesWithDefaults(pack.rules, 'soullink')} players=${slots.length} />
+          <span class="tiny faint">${t('join.rulesHost', '{name} set them as the host – they apply to everyone, and only {name} can change them later.', { name: pack.players?.[hostSlotOf(pack)]?.name || hostSlotOf(pack).toUpperCase() })}</span></div>`}`
+        : html`${friendInvite?.error && html`<p class="warning" role="alert">${t('join.inviteFailed', 'The invite couldn’t be opened: {msg}', { msg: friendInvite.error })}</p>`}
+          ${inviteId && !friendInvite ? html`<p class="small muted">${t('common.loading', 'Loading …')}</p>`
+            : html`<${JoinCode} key=${friendInvite?.code || 'code'} invite=${friendInvite?.code ? friendInvite : null} onPack=${(p, seat) => load(JSON.stringify(p), seat)} />`}
           <details class="group"><summary>${t('join.fileInstead', 'Or use an invite file')}</summary><div style="padding:4px 14px 12px"><${InviteDrop} onText=${load} /></div></details>`}
     </section>
-    ${pack && html`<section class="panel stack">
+    ${together && html`<${TogetherJoinStep} key=${pack.id} pack=${pack} slots=${slots} mine=${mine} setSlot=${setSlot} taken=${taken} myName=${myName} onJoined=${togetherJoined} />`}
+    ${pack && !together && html`<section class="panel stack">
       <h2>${t('join.step2', '2 · Your game')}</h2>
+      ${rom && editions.length > 1 && html`<div class="row small"><span class="muted">${t('join.playWith', 'Play with')}</span>
+        <div class="seg" role="radiogroup" aria-label=${t('join.playWith', 'Play with')}>${editions.map((e) => {
+          const on = rootOf(e.gameId) === rootOf(rom.gameId);
+          return html`<button role="radio" aria-checked=${on} class=${on ? 'on' : ''} onClick=${() => setPickedRomId(e.id)}>${titleOf(rootOf(e.gameId))}</button>`;
+        })}</div></div>`}
       ${rom ? html`<p class="small"><span class="chip ok">${t('join.found', 'Found in your library')}</span> <span class="mono">${rom.name}</span></p>
-        ${pair && html`<p class="small"><span class="chip ok">${t('join.pairChip', 'Other edition')}</span> ${t('join.pairTitle', 'You play {yours}, the host plays {host} – that’s fine for a run without randomizer or ROM hack: everyone catches in their own game.', { yours: titleOf(pair.yours), host: titleOf(pair.host) })}</p>`}
-        ${otherRelease && !pair && html`<p class="small muted">${t('join.otherRelease', 'Another release than the host’s ({host}) – that’s fine: everyone plays their own copy in this run.', { host: releaseOf(baseCrc) || `CRC32 ${baseCrc}` })}</p>`}`
-        : html`<p class="warning">${baseCrc && needsIdenticalRom(pack) ? t('join.missingExact', 'This run is {kind}, so everyone needs exactly the same release: {release}. Add it to your library first.', {
+        ${pair && html`<p class="small"><span class="chip ok">${t('join.pairChip', 'Other edition')}</span> ${pair.randomized
+          ? t('join.pairRando', 'You play {yours} with the host’s randomizer settings – your world is your own.', { yours: titleOf(pair.yours) })
+          : t('join.pairTitle', 'You play {yours}, the host plays {host} – that’s fine: everyone catches in their own game.', { yours: titleOf(pair.yours), host: titleOf(pair.host) })}</p>`}
+        ${otherRelease && !pair && html`<p class="small muted">${pack.randomizer?.enabled
+          ? t('join.otherReleaseRando', 'Another release than the host’s ({host}) – you play it with the host’s randomizer settings, in a world of your own.', { host: releaseOf(baseCrc) || `CRC32 ${baseCrc}` })
+          : t('join.otherRelease', 'Another release than the host’s ({host}) – that’s fine: everyone plays their own copy in this run.', { host: releaseOf(baseCrc) || `CRC32 ${baseCrc}` })}</p>`}`
+        : html`<p class="warning">${baseCrc && needsIdenticalRom(pack) && !ownWorldJoin(pack) ? t('join.missingExact', 'This run is {kind}, so everyone needs exactly the same release: {release}. Add it to your library first.', {
             kind: pack.patch || pack.game?.hackId || pack.game?.hackName ? t('join.kindPatched', 'a ROM hack') : t('join.kindRandom', 'randomized'), release: releaseOf(baseCrc) || `CRC32 ${baseCrc}` })
             + (ownReleases.length ? ' ' + t('join.youHave', 'You have: {list}.', { list: ownReleases.map((r) => releaseOf(r.crc) || r.name).join(', ') }) : '')
-            + (ownMate ? ' ' + t('join.pairNeedsPlain', 'Your copy of {game} only fits a run without randomizer or ROM hack.', { game: titleOf(mateId) }) : '')
+            + (ownMate ? ' ' + (isHackRun(pack) ? t('join.pairNeedsPlain', 'Your copy of {game} only fits a run without ROM hack.', { game: titleOf(mateId) })
+              : t('join.pairNeedsOwnWorld', 'Your copy of {game} doesn’t fit here: this run gives everyone the very same world.', { game: titleOf(mateId) })) : '')
           : baseCrc && !gameById(pack.game?.id) ? t('join.missing', 'Add your own copy of the base game (CRC32 {crc}) to the library first.', { crc: baseCrc })
-          : mateId && gameById(mateId) && !needsIdenticalRom(pack) ? t('join.missingPair', 'Add your own copy of {game} or {mate} to the library first – both editions work in this run.', { game: titleOf(hostRoot), mate: titleOf(mateId) })
+          : mateId && gameById(mateId) && (!needsIdenticalRom(pack) || ownWorldJoin(pack)) ? t('join.missingPair', 'Add your own copy of {game} or {mate} to the library first – both editions work in this run.', { game: titleOf(hostRoot), mate: titleOf(mateId) })
           : t('join.missingGame', 'Add your own copy of {game} to the library first.', { game: gameById(pack.game?.id) ? gameTitle(gameById(pack.game.id)) : pack.game?.title || pack.game?.code || '?' })}</p>
           <div><button class="btn" onClick=${() => navigate('library')}>${t('nav.library', 'Library')}</button></div>`}
       ${pack.patch && (patch ? html`<p class="small"><span class="chip ok">${t('join.patchFound', 'Patch found')}</span> <span class="mono">${patch.name}</span></p>`
@@ -1007,7 +1281,8 @@ function JoinRun() {
         ${myName.trim() && pack.players?.[mine]?.name !== myName.trim() && html`<p class="small muted">${t('join.asName', 'You’ll play as {name} – that’s the name the others see.', { name: myName.trim() })}</p>`}
         ${taken.includes(mine) && html`<p class="small warning info">${t('join.takenHint', 'The host’s app says {name} is already in the run. Only pick it if that’s you on another computer.', { name: pack.players?.[mine]?.name || mine.toUpperCase() })}</p>`}`}
       ${shinyNote(pack) && html`<p class="small muted">${t('join.shiny', 'This run changes shinies ({what}) – your game gets the same.', { what: shinyNote(pack) })}</p>`}
-      ${pack.game?.system === '3ds' && pack.randomizer?.enabled && html`<p class="small muted">${t('join.ctrNote', 'A randomized 3DS run: your game is rebuilt from your own decrypted copy – a few GB and a few minutes. Afterwards souldew checks that it matches the host’s byte for byte.')}</p>`}
+      ${pack.game?.system === '3ds' && pack.randomizer?.enabled && html`<p class="small muted">${pair ? t('join.ctrNotePair', 'A randomized 3DS run: your game is rebuilt from your own decrypted copy – a few GB and a few minutes.') : t('join.ctrNote', 'A randomized 3DS run: your game is rebuilt from your own decrypted copy – a few GB and a few minutes. Afterwards souldew checks that it matches the host’s byte for byte.')}</p>`}
+      <${IntroSaveOption} intro=${intro} forget=${forgetIntro} on=${fromIntro} onChange=${setFromIntro} disabled=${busy} />
       <div><button class="btn primary big" disabled=${busy || !rom || (pack.patch && !patch)} onClick=${build}>${busy ? t('new.building', 'Building …') : t('join.build', 'Build my game & join')}</button></div>
       ${busy && html`<${BuildProgress} state=${progress} name=${(s) => pack.players?.[s]?.name || s?.toUpperCase() || ''} />`}
       ${(busy ? progress?.log || [] : log).length > 0 && html`<div class="log">${(busy ? progress.log : log).map(buildLogText).join('\n')}</div>`}
